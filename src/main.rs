@@ -10,6 +10,7 @@ mod setup_progress;
 
 use api::{ApiError, DataRequest};
 use appcore::localization::Language;
+use viewkit::dispatch::UiSubscription;
 use catalog::{CatalogApp, CatalogRelease, ReleaseResponse, Storefront};
 use mochios_package_protocol as package_protocol;
 use sha2::{Digest, Sha256};
@@ -863,6 +864,41 @@ fn package_service_call(
     ))
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum PackageInventory {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+fn load_installed_packages(
+    packages: State<Vec<InstalledPackage>>,
+    inventory: State<PackageInventory>,
+) -> std::io::Result<UiSubscription> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let subscription = UiSubscription::new(move || {
+        if let Ok(result) = receiver.try_recv() {
+            match result {
+                Ok(snapshot) => {
+                    packages.set(snapshot);
+                    inventory.set(PackageInventory::Ready);
+                }
+                Err(error) => inventory.set(PackageInventory::Failed(error)),
+            }
+        }
+    })
+    .map_err(std::io::Error::other)?;
+    let notifier = subscription.notifier();
+    std::thread::Builder::new()
+        .name("app-store-inventory".into())
+        .spawn(move || {
+            if sender.send(query_installed_packages()).is_ok() {
+                notifier.notify();
+            }
+        })?;
+    Ok(subscription)
+}
+
 fn refresh_installed_packages(packages: &State<Vec<InstalledPackage>>) -> Result<(), String> {
     let refreshed = query_installed_packages()?;
     packages.set(refreshed);
@@ -941,7 +977,7 @@ fn app_detail(
     pending_install: State<Option<PendingInstall>>,
     install_status: State<InstallStatus>,
     installed_packages: State<Vec<InstalledPackage>>,
-    package_query_error: Option<String>,
+    inventory: &PackageInventory,
     ui: &Rc<StoreUi>,
 ) -> VStack {
     let release = match release_status.get() {
@@ -974,7 +1010,12 @@ fn app_detail(
         InstallStatus::Installed { ref bundle_id } if bundle_id == &app.bundle_id => {
             (ui.text("Installed", "インストール済み"), false)
         }
-        _ if package_query_error.is_some() => (ui.text("Unavailable", "利用できません"), false),
+        _ if matches!(inventory, PackageInventory::Loading) => {
+            (ui.text("Checking…", "確認中…"), false)
+        }
+        _ if matches!(inventory, PackageInventory::Failed(_)) => {
+            (ui.text("Unavailable", "利用できません"), false)
+        }
         _ if has_update => (ui.text("Update", "アップデート"), true),
         _ if installed.is_some() => (ui.text("Installed", "インストール済み"), false),
         _ if release.is_some() => (ui.text("Get", "入手"), true),
@@ -990,7 +1031,7 @@ fn app_detail(
         .button(format!("install:{}", app.bundle_id), button_label)
         .style(ButtonStyle::Accent)
         .enabled(button_enabled);
-    if let Some(release) = release {
+    if button_enabled && let Some(release) = release {
         let install_app = app.clone();
         let install_pending = pending_install.clone();
         let install_status = install_status.clone();
@@ -1023,7 +1064,10 @@ fn app_detail(
         InstallStatus::Removed { ref bundle_id } if bundle_id == &app.bundle_id => {
             Some(String::from(ui.text("The application was removed.", "アプリを削除しました。")))
         }
-        _ if package_query_error.is_some() => package_query_error.clone(),
+        _ if matches!(inventory, PackageInventory::Loading) => Some(ui.text(
+            "Checking installed applications…", "インストール済みのアプリを確認しています…",
+        ).into()),
+        _ if let PackageInventory::Failed(error) = inventory => Some(error.clone()),
         _ => match release_status.get() {
             ReleaseStatus::Loading { ref bundle_id } if bundle_id == &app.bundle_id => {
                 Some(String::from(ui.text("Checking compatibility…", "互換性を確認しています…")))
@@ -1158,7 +1202,7 @@ fn library_content(
     selected_app: State<Option<String>>,
     release_status: State<ReleaseStatus>,
     pending_release: State<Option<PendingRelease>>,
-    package_query_error: Option<&str>,
+    inventory: &PackageInventory,
     setup: Rc<setup_progress::SetupProgress>,
     ui: &Rc<StoreUi>,
 ) -> VStack {
@@ -1193,7 +1237,14 @@ fn library_content(
         .alignment(StackAlignment::Stretch)
         .gap(StackGap::ExtraLarge);
     if !updates_only { content = content.child(setup); }
-    if let Some(error) = package_query_error {
+    if matches!(inventory, PackageInventory::Loading) {
+        return content.child(ui::status_content(
+            SymbolName::Internaldrive,
+            ui.text("Checking installed applications…", "インストール済みのアプリを確認しています…"),
+            "",
+        ));
+    }
+    if let PackageInventory::Failed(error) = inventory {
         return content.child(ui::status_content(
             SymbolName::Warning,
             ui.text("Installed applications could not be loaded.", "インストール済みのアプリを読み込めませんでした。"),
@@ -1280,7 +1331,7 @@ fn detail(
     pending_install: State<Option<PendingInstall>>,
     install_status: State<InstallStatus>,
     installed_packages: State<Vec<InstalledPackage>>,
-    package_query_error: State<Option<String>>,
+    inventory: State<PackageInventory>,
     setup: Rc<setup_progress::SetupProgress>,
     ui: &Rc<StoreUi>,
 ) -> VStack {
@@ -1298,7 +1349,7 @@ fn detail(
                     pending_install.clone(),
                     install_status.clone(),
                     installed_packages.clone(),
-                    package_query_error.get(),
+                    &inventory.get(),
                     ui,
                 ),
                 None => catalog_content(
@@ -1325,7 +1376,7 @@ fn detail(
                 selected_app.clone(),
                 release_status.clone(),
                 pending_release.clone(),
-                package_query_error.get().as_deref(),
+                &inventory.get(),
                 setup.clone(),
                 ui,
             )
@@ -1346,7 +1397,7 @@ fn detail(
                 library_content(&Storefront { sections: Vec::new(), categories: Vec::new() },
                     &selection.get(), &icons.get(), &installed_packages.get(),
                     selected_app, release_status, pending_release,
-                    package_query_error.get().as_deref(), setup.clone(), ui)
+                    &inventory.get(), setup.clone(), ui)
             }
         CatalogStatus::Loading => loading_content(ui),
         CatalogStatus::Failed => error_content(ui),
@@ -1447,41 +1498,20 @@ struct AppStoreApp {
     icons: State<Vec<LoadedIcon>>,
     pending_icons: Vec<(u64, String)>,
     installed_packages: State<Vec<InstalledPackage>>,
-    package_query_error: State<Option<String>>,
+    inventory: State<PackageInventory>,
+    inventory_subscription: Option<UiSubscription>,
 }
 
 impl App for AppStoreApp {
     type Body = ui::StoreLayout;
 
     fn new() -> Self {
-        let (installed_packages, package_query_error) = match query_installed_packages() {
-            Ok(packages) => (packages, None),
-            Err(error) => (Vec::new(), Some(error)),
-        };
-        let request_id = next_request_id(STOREFRONT_REQUEST_PREFIX);
-        let (catalog, pending_catalog, icons, pending_icons) =
-            match api::start_storefront_request(request_id) {
-                Ok(DataRequest::Pending) => (
-                    CatalogStatus::Loading,
-                    Some(request_id),
-                    Vec::new(),
-                    Vec::new(),
-                ),
-                Ok(DataRequest::Ready(storefront)) => {
-                    let (icons, pending_icons) = start_icon_requests(&storefront);
-                    (CatalogStatus::Ready(storefront), None, icons, pending_icons)
-                }
-                Err(error) => {
-                    eprintln!("App Store catalog: {error}");
-                    (CatalogStatus::Failed, None, Vec::new(), Vec::new())
-                },
-            };
         Self {
             ui: Rc::new(StoreUi::new(Language::current())),
             setup: setup_progress::SetupProgress::new(),
-            catalog,
+            catalog: CatalogStatus::Loading,
             catalog_revision: State::new(0),
-            pending_catalog,
+            pending_catalog: None,
             search: State::new(String::new()),
             selection: State::new(String::from(SELECTION_ALL)),
             selected_app: State::new(None),
@@ -1489,10 +1519,11 @@ impl App for AppStoreApp {
             install_status: State::new(InstallStatus::Idle),
             pending_release: State::new(None),
             pending_install: State::new(None),
-            icons: State::new(icons),
-            pending_icons,
-            installed_packages: State::new(installed_packages),
-            package_query_error: State::new(package_query_error),
+            icons: State::new(Vec::new()),
+            pending_icons: Vec::new(),
+            installed_packages: State::new(Vec::new()),
+            inventory: State::new(PackageInventory::Loading),
+            inventory_subscription: None,
         }
     }
 
@@ -1502,6 +1533,36 @@ impl App for AppStoreApp {
 
     fn body(&self, _context: &ViewContext) -> Self::Body {
         self.store_view()
+    }
+
+    fn first_frame_presented(&mut self) {
+        match load_installed_packages(self.installed_packages.clone(), self.inventory.clone()) {
+            Ok(subscription) => self.inventory_subscription = Some(subscription),
+            Err(error) => {
+                eprintln!("App Store inventory worker: {error}");
+                self.inventory.set(PackageInventory::Failed(self.ui.text(
+                    "Reading installed applications could not start.",
+                    "インストール済みのアプリを読み込めませんでした。",
+                ).into()));
+            }
+        }
+
+        let request_id = next_request_id(STOREFRONT_REQUEST_PREFIX);
+        match api::start_storefront_request(request_id) {
+            Ok(DataRequest::Pending) => self.pending_catalog = Some(request_id),
+            Ok(DataRequest::Ready(storefront)) => {
+                let (icons, pending_icons) = start_icon_requests(&storefront);
+                self.catalog = CatalogStatus::Ready(storefront);
+                self.icons.set(icons);
+                self.pending_icons = pending_icons;
+                self.catalog_revision.update(|revision| *revision = revision.wrapping_add(1));
+            }
+            Err(error) => {
+                eprintln!("App Store catalog: {error}");
+                self.catalog = CatalogStatus::Failed;
+                self.catalog_revision.update(|revision| *revision = revision.wrapping_add(1));
+            }
+        }
     }
 
     fn handle_platform_message(&mut self, message: &[u8]) -> bool {
@@ -1612,7 +1673,7 @@ impl AppStoreApp {
             self.pending_install.clone(),
             self.install_status.clone(),
             self.installed_packages.clone(),
-            self.package_query_error.clone(),
+            self.inventory.clone(),
             self.setup.clone(),
             &self.ui,
         );

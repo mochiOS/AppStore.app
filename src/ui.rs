@@ -200,7 +200,8 @@ mod tests {
             icons: State::new(Vec::new()),
             pending_icons: Vec::new(),
             installed_packages: State::new(Vec::new()),
-            package_query_error: State::new(None),
+            inventory: State::new(PackageInventory::Ready),
+            inventory_subscription: None,
         }
     }
 
@@ -241,6 +242,46 @@ mod tests {
                 app.selection.set(SELECTION_ALL.into());
             }
         }
+    }
+
+    #[test]
+    fn the_initial_frame_and_pending_library_render_before_services_respond() {
+        let mut app = AppStoreApp::new();
+        app.ui = Rc::new(StoreUi::new(Language::English));
+        assert!(matches!(app.catalog, CatalogStatus::Loading));
+        assert!(app.pending_catalog.is_none());
+        assert!(app.inventory_subscription.is_none());
+
+        for theme in [&Theme::MATERIAL_LIGHT, &Theme::MATERIAL_DARK] {
+            for width in [540.0, 1080.0] {
+                let (list, _) = paint(&app, width, theme);
+                assert!(list.commands().iter().any(|command| matches!(command,
+                    DrawCommand::DrawText { command } if command.text == "Loading applications…")));
+
+                app.selection.set(SELECTION_INSTALLED.into());
+                let (list, _) = paint(&app, width, theme);
+                assert!(list.commands().iter().any(|command| matches!(command,
+                    DrawCommand::DrawText { command } if command.text == "Checking installed applications…")));
+                assert!(!list.commands().iter().any(|command| matches!(command,
+                    DrawCommand::DrawText { command } if command.text == "No applications are installed.")));
+                app.selection.set(SELECTION_ALL.into());
+            }
+        }
+    }
+
+    #[test]
+    fn package_actions_stay_disabled_until_the_inventory_is_available() {
+        let app = store();
+        app.selected_app.set(Some("org.example.notes".into()));
+        app.release_status.set(ReleaseStatus::Ready(release()));
+        app.inventory.set(PackageInventory::Loading);
+        let (_, nodes) = paint(&app, 1080.0, &Theme::MATERIAL_LIGHT);
+        assert!(nodes.iter().any(|node| node.label.as_deref() == Some("Checking…") && !node.enabled));
+        assert!(!nodes.iter().any(|node| node.label.as_deref() == Some("Get") && node.enabled));
+
+        app.inventory.set(PackageInventory::Ready);
+        let (_, nodes) = paint(&app, 1080.0, &Theme::MATERIAL_LIGHT);
+        assert!(nodes.iter().any(|node| node.label.as_deref() == Some("Get") && node.enabled));
     }
 
     #[test]
