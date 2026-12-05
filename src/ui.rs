@@ -28,16 +28,16 @@ pub(super) struct CachedPicker {
     picker: Rc<Picker>,
 }
 
-pub(super) fn page_title(selection: &str, query: &str) -> String {
+pub(super) fn page_title(language: Language, selection: &str, query: &str) -> String {
     if !query.trim().is_empty() {
-        return "Search Results".into();
+        return language.text("Search Results", "検索結果").into();
     }
     match selection {
-        SELECTION_UPDATES => "Updates".into(),
-        SELECTION_INSTALLED => "Installed".into(),
+        SELECTION_UPDATES => language.text("Updates", "アップデート").into(),
+        SELECTION_INSTALLED => language.text("Installed", "インストール済み").into(),
         _ => selection
             .strip_prefix("category:")
-            .unwrap_or("Discover")
+            .unwrap_or(language.text("Discover", "見つける"))
             .into(),
     }
 }
@@ -63,7 +63,7 @@ fn navigation_picker(
     selected_app: State<Option<String>>,
     ui: &Rc<StoreUi>,
 ) -> Rc<Picker> {
-    let mut options = vec![("Discover".into(), SELECTION_ALL.into())];
+    let mut options = vec![(page_title(ui.language, SELECTION_ALL, ""), SELECTION_ALL.into())];
     if let Some(storefront) = storefront {
         options.extend(
             storefront
@@ -73,8 +73,8 @@ fn navigation_picker(
         );
     }
     options.extend([
-        ("Updates".into(), SELECTION_UPDATES.into()),
-        ("Installed".into(), SELECTION_INSTALLED.into()),
+        (page_title(ui.language, SELECTION_UPDATES, ""), SELECTION_UPDATES.into()),
+        (page_title(ui.language, SELECTION_INSTALLED, ""), SELECTION_INSTALLED.into()),
     ]);
     let current = selection.get();
     if let Some(cached) = ui.compact_picker.borrow().as_ref()
@@ -83,7 +83,7 @@ fn navigation_picker(
     {
         return cached.picker.clone();
     }
-    let mut picker = Picker::new(page_title(&current, ""));
+    let mut picker = Picker::new(page_title(ui.language, &current, ""));
     for (label, target) in &options {
         let (search, selection, selected_app, target) = (
             search.clone(),
@@ -128,7 +128,7 @@ pub(super) fn compact_navigation(
         .child(picker)
         .child(StoreSearch {
             field: TextField::with_interaction(ui.search.clone())
-                .placeholder("Search Apps")
+                .placeholder(ui.text("Search Apps", "アプリを検索"))
                 .leading_symbol(SymbolName::Search),
             query: search,
             selected_app,
@@ -185,7 +185,7 @@ mod tests {
             {"bundle_id":"org.example.notes","name":"Notes","version":"1.0.0","developer":"Example","description":"Capture ideas and organize your notes.","subtitle":"Your ideas, together","category":"Productivity"}
         ]}]}"#).unwrap();
         AppStoreApp {
-            ui: Rc::new(StoreUi::default()),
+            ui: Rc::new(StoreUi::new(Language::English)),
             setup: crate::setup_progress::SetupProgress::new(),
             catalog: CatalogStatus::Ready(catalog),
             catalog_revision: State::new(0),
@@ -205,9 +205,48 @@ mod tests {
     }
 
     #[test]
+    fn offline_catalog_and_navigation_follow_the_system_language_at_both_widths() {
+        for (language, title, call_to_recover, search, installed) in [
+            (
+                Language::English,
+                "App Store is unavailable",
+                "The catalog could not be loaded. Check the network connection and reopen App Store.",
+                "Search Apps",
+                "Installed",
+            ),
+            (
+                Language::Japanese,
+                "App Storeに接続できません",
+                "カタログを読み込めませんでした。ネットワーク接続を確認し、App Storeを開き直してください。",
+                "アプリを検索",
+                "インストール済み",
+            ),
+        ] {
+            let mut app = store();
+            app.ui = Rc::new(StoreUi::new(language));
+            app.catalog = CatalogStatus::Failed;
+            for appearance in [Theme::MATERIAL_LIGHT, Theme::MATERIAL_DARK] {
+                for width in [540.0, 1080.0] {
+                    let (list, _) = paint(&app, width, &appearance);
+                    let shown = |label| list.commands().iter().any(|draw| matches!(draw,
+                        DrawCommand::DrawText { command } if command.text == label));
+                    assert!(shown(title));
+                    assert!(shown(call_to_recover));
+                    assert!(shown(search));
+                }
+                app.selection.set(SELECTION_INSTALLED.into());
+                let (list, _) = paint(&app, 1080.0, &appearance);
+                assert!(list.commands().iter().any(|draw| matches!(draw,
+                    DrawCommand::DrawText { command } if command.text == installed)));
+                app.selection.set(SELECTION_ALL.into());
+            }
+        }
+    }
+
+    #[test]
     fn local_library_remains_available_when_the_remote_catalog_fails() {
         let mut app = store();
-        app.catalog = CatalogStatus::Failed("Offline".into());
+        app.catalog = CatalogStatus::Failed;
         app.selection.set(crate::SELECTION_INSTALLED.into());
         app.installed_packages.set(vec![crate::InstalledPackage {
             package_id: "org.example.notes".into(), name: "Notes".into(),

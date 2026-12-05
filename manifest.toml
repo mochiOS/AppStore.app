@@ -33,5 +33,6 @@ requires = [
     "package.inspect",
     "package.remove",
     "package.update",
+    "settings.read",
     "window.create",
 ]

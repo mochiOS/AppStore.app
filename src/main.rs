@@ -9,6 +9,7 @@ mod standard_apps;
 mod setup_progress;
 
 use api::{ApiError, DataRequest};
+use appcore::localization::Language;
 use catalog::{CatalogApp, CatalogRelease, ReleaseResponse, Storefront};
 use mochios_package_protocol as package_protocol;
 use sha2::{Digest, Sha256};
@@ -23,7 +24,6 @@ use viewkit::event::{EventContext, EventResult, ViewEvent};
 use viewkit::prelude::*;
 use viewkit::view::{Constraints, MeasureContext, PaintContext};
 
-const LIBRARY: [&str; 2] = ["Updates", "Installed"];
 const MAX_ICON_DIMENSION: u32 = 2_048;
 const SELECTION_ALL: &str = "all";
 const SELECTION_UPDATES: &str = "library:updates";
@@ -38,8 +38,8 @@ static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 type StoreView = NavigationSplitView<Scroll, Rc<VStack>>;
 
-#[derive(Default)]
 struct StoreUi {
+    language: Language,
     search: TextFieldInteractionState,
     sidebar_scroll: ScrollState,
     browse_scroll: ScrollState,
@@ -49,6 +49,23 @@ struct StoreUi {
     compact_picker: RefCell<Option<ui::CachedPicker>>,
 }
 impl StoreUi {
+    fn new(language: Language) -> Self {
+        Self {
+            language,
+            search: TextFieldInteractionState::new(),
+            sidebar_scroll: ScrollState::new(),
+            browse_scroll: ScrollState::new(),
+            detail_scroll: ScrollState::new(),
+            buttons: RefCell::default(),
+            toolbar: ActionToolbarState::default(),
+            compact_picker: RefCell::default(),
+        }
+    }
+
+    fn text<'a>(&self, english: &'a str, japanese: &'a str) -> &'a str {
+        self.language.text(english, japanese)
+    }
+
     fn interaction(&self, key: impl Into<String>) -> ButtonInteractionState {
         self.buttons
             .borrow_mut()
@@ -147,7 +164,7 @@ enum InstallStatus {
 enum CatalogStatus {
     Loading,
     Ready(Storefront),
-    Failed(String),
+    Failed,
 }
 
 fn next_request_id(prefix: u64) -> u64 {
@@ -295,8 +312,8 @@ fn navigation(
     let all_selected_app = selected_app.clone();
     let all_search = search.clone();
     let all_ui = ui.clone();
-    let mut browse = SidebarSection::new("Explore").item(
-        SidebarItem::with_interaction(ui.interaction("sidebar:discover"), "Discover")
+    let mut browse = SidebarSection::new(ui.text("Explore", "探す")).item(
+        SidebarItem::with_interaction(ui.interaction("sidebar:discover"), ui.text("Discover", "見つける"))
             .symbol(SymbolName::Grid)
             .selected(selection.get() == SELECTION_ALL && search.get().trim().is_empty())
             .on_select(move || {
@@ -331,13 +348,12 @@ fn navigation(
             );
         }
     }
-    let mut library = SidebarSection::new("Library");
-    for label in LIBRARY {
-        let (symbol, target) = match label {
-            "Updates" => (SymbolName::ArrowDownCircle, SELECTION_UPDATES),
-            "Installed" => (SymbolName::Internaldrive, SELECTION_INSTALLED),
-            _ => continue,
-        };
+    let mut library = SidebarSection::new(ui.text("Library", "ライブラリ"));
+    for (target, symbol) in [
+        (SELECTION_UPDATES, SymbolName::ArrowDownCircle),
+        (SELECTION_INSTALLED, SymbolName::Internaldrive),
+    ] {
+        let label = ui::page_title(ui.language, target, "");
         let library_selection = selection.clone();
         let library_selected_app = selected_app.clone();
         let library_search = search.clone();
@@ -366,7 +382,7 @@ fn navigation(
         .child(
             StoreSearch {
                 field: TextField::with_interaction(ui.search.clone())
-                    .placeholder("Search Apps")
+                    .placeholder(ui.text("Search Apps", "アプリを検索"))
                     .leading_symbol(SymbolName::Search),
                 input: ui.search.clone(),
                 query: search,
@@ -415,7 +431,7 @@ fn app_tile(
     .single_line(true)
     .trailing_symbol(SymbolName::ChevronRight);
     if installed {
-        row = row.trailing("Installed");
+        row = row.trailing(ui.text("Installed", "インストール済み"));
     }
     row.on_select(move || {
         scroll.reset();
@@ -529,14 +545,14 @@ fn catalog_content(
                 SymbolName::Grid
             },
             if searching {
-                "No matching applications"
+                ui.text("No matching applications", "一致するアプリがありません")
             } else {
-                "No applications available"
+                ui.text("No applications available", "利用できるアプリがありません")
             },
             if searching {
-                "Try an application name, developer, or a different search."
+                ui.text("Try an application name, developer, or a different search.", "アプリ名や開発元、別のキーワードで検索してください。")
             } else {
-                "Applications will appear here when they are available in the catalog."
+                ui.text("Applications will appear here when they are available in the catalog.", "カタログに追加されたアプリがここに表示されます。")
             },
         );
     }
@@ -546,12 +562,12 @@ fn catalog_content(
     } else {
         "applications"
     };
-    let subtitle = if searching {
-        format!("{count} {noun} for “{}”", query.trim())
-    } else if category.is_some() {
-        format!("{count} {noun}")
-    } else {
-        String::from("Applications for your mochiOS desktop")
+    let subtitle = match (ui.language, searching, category.is_some()) {
+        (Language::Japanese, true, _) => format!("「{}」の検索結果 {count}件", query.trim()),
+        (Language::English, true, _) => format!("{count} {noun} for “{}”", query.trim()),
+        (Language::Japanese, false, true) => format!("{count}件のアプリ"),
+        (Language::English, false, true) => format!("{count} {noun}"),
+        (_, false, false) => ui.text("Applications for your mochiOS desktop", "mochiOSで使えるアプリ").into(),
     };
     let mut content = VStack::new()
         .alignment(StackAlignment::Stretch)
@@ -944,25 +960,25 @@ fn app_detail(
         .is_some_and(|(installed, release)| version_is_newer(&release.version, &installed.version));
     let (button_label, button_enabled) = match install_status.get() {
         InstallStatus::Downloading { ref bundle_id } if bundle_id == &app.bundle_id => {
-            ("Downloading", false)
+            (ui.text("Downloading", "ダウンロード中"), false)
         }
         InstallStatus::Installing { ref bundle_id } if bundle_id == &app.bundle_id => {
-            ("Installing", false)
+            (ui.text("Installing", "インストール中"), false)
         }
         InstallStatus::Removing { ref bundle_id } if bundle_id == &app.bundle_id => {
-            ("Removing", false)
+            (ui.text("Removing", "削除中"), false)
         }
         InstallStatus::Downloading { .. }
         | InstallStatus::Installing { .. }
-        | InstallStatus::Removing { .. } => ("Busy", false),
+        | InstallStatus::Removing { .. } => (ui.text("Busy", "処理中"), false),
         InstallStatus::Installed { ref bundle_id } if bundle_id == &app.bundle_id => {
-            ("Installed", false)
+            (ui.text("Installed", "インストール済み"), false)
         }
-        _ if package_query_error.is_some() => ("Unavailable", false),
-        _ if has_update => ("Update", true),
-        _ if installed.is_some() => ("Installed", false),
-        _ if release.is_some() => ("Get", true),
-        _ => ("Get", false),
+        _ if package_query_error.is_some() => (ui.text("Unavailable", "利用できません"), false),
+        _ if has_update => (ui.text("Update", "アップデート"), true),
+        _ if installed.is_some() => (ui.text("Installed", "インストール済み"), false),
+        _ if release.is_some() => (ui.text("Get", "入手"), true),
+        _ => (ui.text("Get", "入手"), false),
     };
     let version = release
         .as_ref()
@@ -996,25 +1012,25 @@ fn app_detail(
             ref message,
         } if bundle_id == &app.bundle_id => Some(message.clone()),
         InstallStatus::Downloading { ref bundle_id } if bundle_id == &app.bundle_id => {
-            Some(String::from("Downloading and verifying the package…"))
+            Some(String::from(ui.text("Downloading and verifying the package…", "パッケージをダウンロードして検証しています…")))
         }
         InstallStatus::Installing { ref bundle_id } if bundle_id == &app.bundle_id => {
-            Some(String::from("Installing the verified package…"))
+            Some(String::from(ui.text("Installing the verified package…", "検証済みのパッケージをインストールしています…")))
         }
         InstallStatus::Installed { ref bundle_id } if bundle_id == &app.bundle_id => {
-            Some(String::from("The application was installed."))
+            Some(String::from(ui.text("The application was installed.", "アプリをインストールしました。")))
         }
         InstallStatus::Removed { ref bundle_id } if bundle_id == &app.bundle_id => {
-            Some(String::from("The application was removed."))
+            Some(String::from(ui.text("The application was removed.", "アプリを削除しました。")))
         }
         _ if package_query_error.is_some() => package_query_error.clone(),
         _ => match release_status.get() {
             ReleaseStatus::Loading { ref bundle_id } if bundle_id == &app.bundle_id => {
-                Some(String::from("Checking compatibility…"))
+                Some(String::from(ui.text("Checking compatibility…", "互換性を確認しています…")))
             }
             ReleaseStatus::Unavailable { ref bundle_id } if bundle_id == &app.bundle_id => {
                 Some(String::from(
-                    "No x86_64 release compatible with this version of mochiOS is available.",
+                    ui.text("No x86_64 release compatible with this version of mochiOS is available.", "このバージョンのmochiOSに対応するx86_64向けリリースがありません。"),
                 ))
             }
             ReleaseStatus::Failed {
@@ -1033,7 +1049,7 @@ fn app_detail(
         let remove_packages = installed_packages.clone();
         let bundle_id = app.bundle_id.clone();
         actions = actions.child(
-            ui.button(format!("remove:{}", app.bundle_id), "Remove")
+            ui.button(format!("remove:{}", app.bundle_id), ui.text("Remove", "削除"))
                 .style(ButtonStyle::Standard)
                 .enabled(pending_install.get().is_none())
                 .on_click(move || {
@@ -1054,14 +1070,14 @@ fn app_detail(
                 }),
         );
     }
-    let mut information = SettingsSection::new("Information")
-        .row(settings_value("Version", "", version))
-        .row(settings_value("Developer", "", app.developer.clone()));
+    let mut information = SettingsSection::new(ui.text("Information", "アプリ情報"))
+        .row(settings_value(ui.text("Version", "バージョン"), "", version))
+        .row(settings_value(ui.text("Developer", "開発元"), "", app.developer.clone()));
     if !app.category.trim().is_empty() {
-        information = information.row(settings_value("Category", "", app.category.clone()));
+        information = information.row(settings_value(ui.text("Category", "カテゴリ"), "", app.category.clone()));
     }
     if let Some(size) = size {
-        information = information.row(settings_value("Download Size", "", size));
+        information = information.row(settings_value(ui.text("Download Size", "ダウンロードサイズ"), "", size));
     }
     let mut content = VStack::new()
         .alignment(StackAlignment::Stretch)
@@ -1112,18 +1128,21 @@ fn app_detail(
         };
         content = content
             .child(
-                ProgressBar::new((percent / 100.0) as f32).accessibility_label("Package download"),
+                ProgressBar::new((percent / 100.0) as f32).accessibility_label(ui.text("Package download", "パッケージのダウンロード")),
             )
-            .child(Text::metadata(format!("Downloaded {percent:.0}%")));
+            .child(Text::metadata(match ui.language {
+                Language::Japanese => format!("ダウンロード済み {percent:.0}%"),
+                Language::English => format!("Downloaded {percent:.0}%"),
+            }));
     }
     content
         .child(
             VStack::new()
                 .alignment(StackAlignment::Stretch)
                 .gap(StackGap::Small)
-                .child(Text::styled("About", TextRole::TitleSmall))
+                .child(Text::styled(ui.text("About", "アプリについて"), TextRole::TitleSmall))
                 .child(Text::body(if app.description.trim().is_empty() {
-                    "No description is available."
+                    ui.text("No description is available.", "アプリの説明はありません。")
                 } else {
                     &app.description
                 })),
@@ -1177,7 +1196,7 @@ fn library_content(
     if let Some(error) = package_query_error {
         return content.child(ui::status_content(
             SymbolName::Warning,
-            "Installed applications could not be loaded.",
+            ui.text("Installed applications could not be loaded.", "インストール済みのアプリを読み込めませんでした。"),
             error,
         ));
     }
@@ -1189,14 +1208,14 @@ fn library_content(
                 SymbolName::Internaldrive
             },
             if updates_only {
-                "All applications are up to date."
+                ui.text("All applications are up to date.", "すべてのアプリが最新です。")
             } else {
-                "No applications are installed."
+                ui.text("No applications are installed.", "インストール済みのアプリがありません。")
             },
             if updates_only {
-                "Updates for your installed applications will appear here."
+                ui.text("Updates for your installed applications will appear here.", "利用可能なアップデートがここに表示されます。")
             } else {
-                "Applications you install will appear here."
+                ui.text("Applications you install will appear here.", "インストールしたアプリがここに表示されます。")
             },
         ));
     }
@@ -1214,14 +1233,14 @@ fn library_content(
         })));
     }
     if !other_packages.is_empty() {
-        content = content.child(SettingsSection::new("Other Installed Applications").rows(
+        content = content.child(SettingsSection::new(ui.text("Other Installed Applications", "その他のインストール済みアプリ")).rows(
             other_packages.into_iter().map(|package| {
                 settings_value(
                     package.name.clone(),
                     if package.built_in {
-                        "Included with mochiOS"
+                        ui.text("Included with mochiOS", "mochiOSに付属")
                     } else {
-                        "Not listed in this catalog"
+                        ui.text("Not listed in this catalog", "このカタログへの掲載なし")
                     },
                     package.version.clone(),
                 )
@@ -1231,21 +1250,23 @@ fn library_content(
     content
 }
 
-fn loading_content() -> VStack {
+fn loading_content(ui: &StoreUi) -> VStack {
     ui::status_content(
         SymbolName::Grid,
-        "Loading applications…",
-        "Connecting to App Store.",
+        ui.text("Loading applications…", "アプリを読み込んでいます…"),
+        ui.text("Connecting to App Store.", "App Storeに接続しています。"),
     )
 }
 
-fn error_content(error: &str) -> VStack {
+fn error_content(ui: &StoreUi) -> VStack {
     ui::status_content(
         SymbolName::Warning,
-        "App Store is unavailable",
-        "The catalog could not be loaded. Check the network connection and reopen App Store.",
+        ui.text("App Store is unavailable", "App Storeに接続できません"),
+        ui.text(
+            "The catalog could not be loaded. Check the network connection and reopen App Store.",
+            "カタログを読み込めませんでした。ネットワーク接続を確認し、App Storeを開き直してください。",
+        ),
     )
-    .child(Text::metadata(error).alignment(TextAlignment::Center))
 }
 
 fn detail(
@@ -1265,7 +1286,7 @@ fn detail(
 ) -> VStack {
     let is_detail = selected_app.get().is_some();
     let back_selection = selected_app.clone();
-    let page_title = ui::page_title(&selection.get(), &search.get());
+    let page_title = ui::page_title(ui.language, &selection.get(), &search.get());
     let content = match catalog {
         CatalogStatus::Ready(storefront) if selected_app.get().is_some() => {
             let selected = selected_app.get().unwrap_or_default();
@@ -1320,27 +1341,27 @@ fn detail(
             &installed_packages.get(),
             ui,
         ),
-        CatalogStatus::Loading | CatalogStatus::Failed(_)
+        CatalogStatus::Loading | CatalogStatus::Failed
             if selection.get().starts_with("library:") && search.get().trim().is_empty() => {
                 library_content(&Storefront { sections: Vec::new(), categories: Vec::new() },
                     &selection.get(), &icons.get(), &installed_packages.get(),
                     selected_app, release_status, pending_release,
                     package_query_error.get().as_deref(), setup.clone(), ui)
             }
-        CatalogStatus::Loading => loading_content(),
-        CatalogStatus::Failed(error) => error_content(error),
+        CatalogStatus::Loading => loading_content(ui),
+        CatalogStatus::Failed => error_content(ui),
     };
 
     let surface = ContentArea::pane(content);
     let mut toolbar = ActionToolbar::new(ui.toolbar.clone()).title(if is_detail {
-        "App Details"
+        ui.text("App Details", "アプリの詳細")
     } else {
         &page_title
     });
     if is_detail {
         toolbar = toolbar.leading(
             ui::ToolbarAction::Back,
-            ui.button("back", "Back")
+            ui.button("back", ui.text("Back", "戻る"))
                 .leading_symbol(SymbolName::ChevronLeft)
                 .on_click(move || back_selection.set(None)),
         );
@@ -1450,15 +1471,13 @@ impl App for AppStoreApp {
                     let (icons, pending_icons) = start_icon_requests(&storefront);
                     (CatalogStatus::Ready(storefront), None, icons, pending_icons)
                 }
-                Err(error) => (
-                    CatalogStatus::Failed(error.to_string()),
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                ),
+                Err(error) => {
+                    eprintln!("App Store catalog: {error}");
+                    (CatalogStatus::Failed, None, Vec::new(), Vec::new())
+                },
             };
         Self {
-            ui: Rc::new(StoreUi::default()),
+            ui: Rc::new(StoreUi::new(Language::current())),
             setup: setup_progress::SetupProgress::new(),
             catalog,
             catalog_revision: State::new(0),
@@ -1502,7 +1521,8 @@ impl App for AppStoreApp {
                     self.pending_icons = pending_icons;
                 }
                 Err(error) => {
-                    self.catalog = CatalogStatus::Failed(error.to_string());
+                    eprintln!("App Store catalog: {error}");
+                    self.catalog = CatalogStatus::Failed;
                 }
             }
             self.catalog_revision.update(|revision| {
@@ -1579,7 +1599,7 @@ impl AppStoreApp {
         let _ = self.catalog_revision.get();
         let storefront = match &self.catalog {
             CatalogStatus::Ready(storefront) => Some(storefront),
-            CatalogStatus::Loading | CatalogStatus::Failed(_) => None,
+            CatalogStatus::Loading | CatalogStatus::Failed => None,
         };
         let detail = detail(
             &self.catalog,
@@ -1646,7 +1666,7 @@ mod tests {
     fn search_from_a_detail_page_updates_results_and_survives_reconstruction() {
         use super::*;
         use viewkit::typography::TextMeasurer;
-        let ui = Rc::new(StoreUi::default());
+        let ui = Rc::new(StoreUi::new(Language::English));
         let query = State::new(String::new());
         let selected = State::new(Some(String::from("org.example.app")));
         ui.search.set_focused(true);
@@ -1692,7 +1712,7 @@ mod tests {
             {"bundle_id":"org.example.notes","name":"Notes","version":"1.0","developer":"mochiOS","category":"Productivity"},
             {"bundle_id":"org.example.paint","name":"Paint","version":"1.0","developer":"mochiOS","category":"Graphics"}
         ]}]}"#).unwrap();
-        let ui = Rc::new(StoreUi::default());
+        let ui = Rc::new(StoreUi::new(Language::English));
         let content = catalog_content(
             &storefront,
             "Paint",
