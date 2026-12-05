@@ -300,6 +300,66 @@ mod tests {
         assert!(labels.contains(&"Notes"));
         assert!(!labels.contains(&"App Store is unavailable"));
     }
+    #[test]
+    fn unavailable_updates_never_look_current_and_installed_apps_remain_visible() {
+        for (language, checking, unavailable, current, local_heading, updates, installed) in [
+            (Language::English, "Checking for updates…", "Updates could not be checked.",
+                "All applications are up to date.", "Installed Applications", "Updates", "Installed"),
+            (Language::Japanese, "アップデートを確認しています…", "アップデートを確認できませんでした。",
+                "すべてのアプリが最新です。", "インストール済みのアプリ", "アップデート", "インストール済み"),
+        ] {
+            for theme in [&Theme::MATERIAL_LIGHT, &Theme::MATERIAL_DARK] {
+                let mut app = store();
+                app.ui = Rc::new(StoreUi::new(language));
+                app.installed_packages.set(vec![InstalledPackage {
+                    package_id: "org.example.notes".into(), name: "Notes".into(),
+                    version: "1.0.0".into(), kind: "application".into(),
+                    built_in: true, removable: false,
+                }]);
+                let view_bounds = Rect::new(0.0, 0.0, 1080.0, 700.0);
+                let click_sidebar = |label| {
+                    let (_, nodes) = paint(&app, 1080.0, theme);
+                    let row = nodes.iter().find(|node| {
+                        node.label.as_deref() == Some(label) && node.enabled
+                    }).unwrap().bounds;
+                    let position = Point::new(
+                        row.origin.x + row.size.width / 2.0,
+                        row.origin.y + row.size.height / 2.0,
+                    );
+                    let mut text = TextMeasurer::new();
+                    let mut context = EventContext::new(theme, &theme.typography, &mut text);
+                    app.store_view().handle_event(view_bounds,
+                        &ViewEvent::PointerPressed { position, button: PointerButton::Primary }, &mut context);
+                    app.store_view().handle_event(view_bounds,
+                        &ViewEvent::PointerReleased { position, button: PointerButton::Primary }, &mut context);
+                };
+                let has_text = |app: &AppStoreApp, text: &str| {
+                    [540.0, 1080.0].into_iter().all(|width| paint(app, width, theme).0.commands()
+                        .iter().any(|draw| matches!(draw,
+                            DrawCommand::DrawText { command } if command.text == text)))
+                };
+                click_sidebar(updates);
+                assert_eq!(app.selection.get(), crate::SELECTION_UPDATES);
+                assert!(has_text(&app, current));
+                click_sidebar(installed);
+                assert_eq!(app.selection.get(), SELECTION_INSTALLED);
+
+                app.selection.set(crate::SELECTION_UPDATES.into());
+                app.catalog = CatalogStatus::Loading;
+                assert!(has_text(&app, checking));
+                assert!(!has_text(&app, current));
+                app.catalog = CatalogStatus::Failed;
+                assert!(has_text(&app, unavailable));
+                assert!(!has_text(&app, current));
+
+                app.selection.set(SELECTION_INSTALLED.into());
+                assert!(has_text(&app, local_heading));
+                assert!(has_text(&app, "Notes"));
+                assert!(!has_text(&app, unavailable));
+            }
+        }
+    }
+
     fn paint(
         app: &AppStoreApp,
         width: f32,

@@ -1270,7 +1270,8 @@ fn library_content(
             },
         ));
     }
-    if !apps.is_empty() {
+    let has_catalogued_apps = !apps.is_empty();
+    if has_catalogued_apps {
         content = content.child(List::new().rows(apps.into_iter().map(|app| {
             app_tile(
                 app,
@@ -1284,7 +1285,12 @@ fn library_content(
         })));
     }
     if !other_packages.is_empty() {
-        content = content.child(SettingsSection::new(ui.text("Other Installed Applications", "その他のインストール済みアプリ")).rows(
+        let heading = if has_catalogued_apps {
+            ui.text("Other Installed Applications", "その他のインストール済みアプリ")
+        } else {
+            ui.text("Installed Applications", "インストール済みのアプリ")
+        };
+        content = content.child(SettingsSection::new(heading).rows(
             other_packages.into_iter().map(|package| {
                 settings_value(
                     package.name.clone(),
@@ -1337,7 +1343,11 @@ fn detail(
 ) -> VStack {
     let is_detail = selected_app.get().is_some();
     let back_selection = selected_app.clone();
-    let page_title = ui::page_title(ui.language, &selection.get(), &search.get());
+    let selected_page = selection.get();
+    let query = search.get();
+    let browsing_library = query.trim().is_empty()
+        && matches!(selected_page.as_str(), SELECTION_INSTALLED | SELECTION_UPDATES);
+    let page_title = ui::page_title(ui.language, &selected_page, &query);
     let content = match catalog {
         CatalogStatus::Ready(storefront) if selected_app.get().is_some() => {
             let selected = selected_app.get().unwrap_or_default();
@@ -1365,9 +1375,7 @@ fn detail(
                 ),
             }
         }
-        CatalogStatus::Ready(storefront)
-            if selection.get().starts_with("library:") && search.get().trim().is_empty() =>
-        {
+        CatalogStatus::Ready(storefront) if browsing_library => {
             library_content(
                 storefront,
                 &selection.get(),
@@ -1393,12 +1401,30 @@ fn detail(
             ui,
         ),
         CatalogStatus::Loading | CatalogStatus::Failed
-            if selection.get().starts_with("library:") && search.get().trim().is_empty() => {
-                library_content(&Storefront { sections: Vec::new(), categories: Vec::new() },
-                    &selection.get(), &icons.get(), &installed_packages.get(),
-                    selected_app, release_status, pending_release,
-                    &inventory.get(), setup.clone(), ui)
-            }
+            if browsing_library && selected_page == SELECTION_INSTALLED =>
+        {
+            library_content(
+                &Storefront { sections: Vec::new(), categories: Vec::new() },
+                &selected_page,
+                &icons.get(),
+                &installed_packages.get(),
+                selected_app, release_status, pending_release,
+                &inventory.get(), setup, ui,
+            )
+        }
+        CatalogStatus::Loading if browsing_library => ui::status_content(
+            SymbolName::ArrowDownCircle,
+            ui.text("Checking for updates…", "アップデートを確認しています…"),
+            "",
+        ),
+        CatalogStatus::Failed if browsing_library => ui::status_content(
+            SymbolName::Warning,
+            ui.text("Updates could not be checked.", "アップデートを確認できませんでした。"),
+            ui.text(
+                "Check the network connection and reopen App Store.",
+                "ネットワーク接続を確認し、App Storeを開き直してください。",
+            ),
+        ),
         CatalogStatus::Loading => loading_content(ui),
         CatalogStatus::Failed => error_content(ui),
     };
