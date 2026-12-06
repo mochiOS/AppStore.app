@@ -1530,9 +1530,10 @@ impl App for AppStoreApp {
     type Body = ui::StoreLayout;
 
     fn new() -> Self {
+        let language = Language::current();
         Self {
-            ui: Rc::new(StoreUi::new(Language::current())),
-            setup: setup_progress::SetupProgress::new(),
+            ui: Rc::new(StoreUi::new(language)),
+            setup: setup_progress::SetupProgress::new(language),
             catalog: CatalogStatus::Loading,
             catalog_revision: State::new(0),
             pending_catalog: None,
@@ -1560,6 +1561,9 @@ impl App for AppStoreApp {
     }
 
     fn first_frame_presented(&mut self) {
+        #[cfg(target_os = "mochios")]
+        self.setup.start_after_first_frame();
+
         match load_installed_packages(self.installed_packages.clone(), self.inventory.clone()) {
             Ok(subscription) => self.inventory_subscription = Some(subscription),
             Err(error) => {

@@ -198,7 +198,7 @@ mod tests {
         ]}]}"#).unwrap();
         AppStoreApp {
             ui: Rc::new(StoreUi::new(Language::English)),
-            setup: crate::setup_progress::SetupProgress::new(),
+            setup: crate::setup_progress::SetupProgress::new(Language::English),
             catalog: CatalogStatus::Ready(catalog),
             catalog_revision: State::new(0),
             pending_catalog: None,
