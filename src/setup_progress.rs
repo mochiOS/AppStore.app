@@ -2,22 +2,26 @@
 //! off the UI thread; this adapter renders ordinary ViewKit settings rows.
 use appcore::localization::Language;
 use mochios_package_protocol::provisioning as wire;
+#[cfg(any(test, target_os = "mochios"))]
+use std::sync::Mutex;
+use std::{cell::RefCell, rc::Rc};
+#[cfg(target_os = "mochios")]
 use std::{
-    cell::RefCell,
-    rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+#[cfg(target_os = "mochios")]
+use viewkit::dispatch::UiSubscription;
 use viewkit::{
     event::{EventContext, EventResult, ViewEvent},
     prelude::*,
     view::{Constraints, MeasureContext, PaintContext},
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Row {
     phase: wire::Phase,
     percent: u8,
@@ -26,10 +30,29 @@ struct Row {
 
 type Snapshot = Result<Vec<Row>, String>;
 
+// The worker keeps its last observed value, and only the latest distinct
+// value needs to cross to the UI thread.
+#[cfg(any(test, target_os = "mochios"))]
+fn queue_changed_snapshot(
+    pending: &Mutex<Option<Snapshot>>,
+    last: &mut Option<Snapshot>,
+    next: Snapshot,
+) -> bool {
+    if last.as_ref() == Some(&next) {
+        return false;
+    }
+    let mut slot = pending.lock().unwrap_or_else(|error| error.into_inner());
+    *slot = Some(next.clone());
+    *last = Some(next);
+    true
+}
+
 pub(super) struct SetupProgress {
     language: Language,
-    pending: Arc<Mutex<Option<Snapshot>>>,
     current: RefCell<Option<Snapshot>>,
+    #[cfg(target_os = "mochios")]
+    subscription: RefCell<Option<UiSubscription>>,
+    #[cfg(target_os = "mochios")]
     stop: Arc<AtomicBool>,
 }
 
@@ -41,20 +64,41 @@ impl SetupProgress {
         let snapshot = Some(Ok(Vec::new()));
         Rc::new(Self {
             language,
-            pending: Arc::new(Mutex::new(snapshot)),
-            current: RefCell::new(None),
+            current: RefCell::new(snapshot),
+            #[cfg(target_os = "mochios")]
+            subscription: RefCell::new(None),
+            #[cfg(target_os = "mochios")]
             stop: Arc::new(AtomicBool::new(false)),
         })
     }
 
     #[cfg(target_os = "mochios")]
-    pub(super) fn start_after_first_frame(&self) {
+    pub(super) fn start_after_first_frame(self: &Rc<Self>) {
+        let pending = Arc::new(Mutex::new(None::<Snapshot>));
+        let reader = pending.clone();
+        let progress = Rc::downgrade(self);
+        let subscription = match UiSubscription::new(move || {
+            let snapshot = reader
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let (Some(progress), Some(snapshot)) = (progress.upgrade(), snapshot) {
+                *progress.current.borrow_mut() = Some(snapshot);
+            }
+        }) {
+            Ok(subscription) => subscription,
+            Err(error) => {
+                *self.current.borrow_mut() = Some(Err(error.to_string()));
+                return;
+            }
+        };
+        let notifier = subscription.notifier();
         let stop = self.stop.clone();
-        let pending = self.pending.clone();
-        let spawned = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("store-setup-status".into())
             .spawn(move || {
                 let _ = mochi_user_platform::ipc::create();
+                let mut last = None;
                 while !stop.load(Ordering::Relaxed) {
                     let snapshot =
                         mochios_package_client::standard_applications(wire::Request::Query)
@@ -71,11 +115,8 @@ impl SetupProgress {
                     let complete = snapshot.as_ref().is_ok_and(|rows: &Vec<Row>| {
                         rows.iter().all(|row| row.phase == wire::Phase::Complete)
                     });
-                    // Keep only the latest snapshot while Installed is hidden.
-                    if let Ok(mut slot) = pending.lock() {
-                        *slot = Some(snapshot);
-                    } else {
-                        return;
+                    if queue_changed_snapshot(&pending, &mut last, snapshot) && !notifier.notify() {
+                        break;
                     }
                     if complete {
                         break;
@@ -87,22 +128,13 @@ impl SetupProgress {
                         std::thread::sleep(Duration::from_millis(200));
                     }
                 }
-            });
-        if let Err(error) = spawned
-            && let Ok(mut slot) = self.pending.lock()
-        {
-            *slot = Some(Err(error.to_string()));
+            }) {
+            Ok(_) => *self.subscription.borrow_mut() = Some(subscription),
+            Err(error) => *self.current.borrow_mut() = Some(Err(error.to_string())),
         }
     }
 
     fn content(&self) -> VStack {
-        // The mutex only protects a move of five small records; no IPC or
-        // filesystem operation runs while the UI can hold this lock.
-        if let Ok(mut slot) = self.pending.lock() {
-            if let Some(snapshot) = slot.take() {
-                *self.current.borrow_mut() = Some(snapshot);
-            }
-        }
         let mut content = VStack::new()
             .alignment(StackAlignment::Stretch)
             .gap(StackGap::Small);
@@ -172,6 +204,7 @@ impl SetupProgress {
     }
 }
 
+#[cfg(target_os = "mochios")]
 impl Drop for SetupProgress {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -185,13 +218,6 @@ impl View for SetupProgress {
 
     fn paint(&self, bounds: Rect, context: &mut PaintContext<'_>) {
         self.content().paint(bounds, context);
-        if self.current.borrow().as_ref().is_none_or(|snapshot| {
-            snapshot.as_ref().map_or(true, |rows| {
-                rows.iter().any(|row| row.phase != wire::Phase::Complete)
-            })
-        }) {
-            context.request_redraw_at(Instant::now() + Duration::from_millis(500));
-        }
     }
 
     fn handle_event(
@@ -215,8 +241,10 @@ mod tests {
     fn panel(language: Language, snapshot: Option<Snapshot>) -> SetupProgress {
         SetupProgress {
             language,
-            pending: Arc::new(Mutex::new(snapshot)),
-            current: RefCell::new(None),
+            current: RefCell::new(snapshot),
+            #[cfg(target_os = "mochios")]
+            subscription: RefCell::new(None),
+            #[cfg(target_os = "mochios")]
             stop: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -304,6 +332,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn worker_notifies_only_for_distinct_progress_reasons_and_completion() {
+        let pending = Mutex::new(None);
+        let mut last = None;
+        let progress = |percent| {
+            Ok(vec![Row {
+                phase: wire::Phase::Downloading,
+                percent,
+                error: String::new(),
+            }])
+        };
+
+        assert!(queue_changed_snapshot(&pending, &mut last, progress(10)));
+        assert!(!queue_changed_snapshot(&pending, &mut last, progress(10)));
+        assert!(queue_changed_snapshot(&pending, &mut last, progress(50)));
+        assert_eq!(pending.lock().unwrap().take(), Some(progress(50)));
+        assert!(!queue_changed_snapshot(&pending, &mut last, progress(50)));
+        assert!(pending.lock().unwrap().is_none());
+
+        let failed = Err("service temporarily unavailable".into());
+        assert!(queue_changed_snapshot(&pending, &mut last, failed));
+        let complete = Ok(vec![Row {
+            phase: wire::Phase::Complete,
+            percent: 100,
+            error: String::new(),
+        }]);
+        assert!(queue_changed_snapshot(
+            &pending,
+            &mut last,
+            complete.clone()
+        ));
+        assert_eq!(pending.lock().unwrap().take(), Some(complete));
+    }
+
+    #[test]
+    fn unchanged_setup_rows_do_not_schedule_another_frame() {
+        use viewkit::view::RedrawSchedule;
+
+        let panel = panel(
+            Language::English,
+            Some(Ok(vec![Row {
+                phase: wire::Phase::Downloading,
+                percent: 45,
+                error: String::new(),
+            }])),
+        );
+        let theme = Theme::MATERIAL_DARK;
+        let mut list = DisplayList::new();
+        let mut fonts = TextMeasurer::new();
+        let mut schedule = RedrawSchedule::new();
+        panel.paint(
+            Rect::new(0., 0., 700., 500.),
+            &mut PaintContext::new(&mut list, &theme, &theme.typography, &mut fonts)
+                .with_redraw_schedule(&mut schedule),
+        );
+        assert_eq!(
+            schedule.deadline(),
+            None,
+            "unchanged setup must not schedule a frame"
+        );
     }
 
     #[test]
