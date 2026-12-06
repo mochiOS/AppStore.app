@@ -1308,8 +1308,7 @@ fn library_content(
 }
 
 fn loading_content(ui: &StoreUi) -> VStack {
-    ui::status_content(
-        SymbolName::Grid,
+    ui::loading_status(
         ui.text("Loading applications…", "アプリを読み込んでいます…"),
         ui.text("Connecting to App Store.", "App Storeに接続しています。"),
     )
@@ -1412,8 +1411,7 @@ fn detail(
                 &inventory.get(), setup, ui,
             )
         }
-        CatalogStatus::Loading if browsing_library => ui::status_content(
-            SymbolName::ArrowDownCircle,
+        CatalogStatus::Loading if browsing_library => ui::loading_status(
             ui.text("Checking for updates…", "アップデートを確認しています…"),
             "",
         ),

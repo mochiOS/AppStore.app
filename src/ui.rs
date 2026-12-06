@@ -11,15 +11,27 @@ pub(super) fn status_content(
     title: impl Into<String>,
     description: impl Into<String>,
 ) -> VStack {
-    VStack::new()
+    status(Icon::new(symbol), Text::styled(title, TextRole::TitleSmall), description)
+}
+
+pub(super) fn loading_status(title: &str, description: &str) -> VStack {
+    status(
+        ProgressBar::indeterminate().circular().wavy().accessibility_label(title),
+        Text::styled(title, TextRole::TitleSmall).accessibility_hidden(true),
+        description,
+    )
+}
+
+fn status(marker: impl View + 'static, title: Text, description: impl Into<String>) -> VStack {
+    let content = VStack::new()
         .distribution(StackDistribution::Center)
-        .child(Icon::new(symbol))
-        .child(Text::styled(title, TextRole::TitleSmall).alignment(TextAlignment::Center))
-        .child(
-            Text::body(description)
-                .tone(TextTone::Secondary)
-                .alignment(TextAlignment::Center),
-        )
+        .child(marker)
+        .child(title.alignment(TextAlignment::Center));
+    let description = description.into();
+    if description.is_empty() {
+        return content;
+    }
+    content.child(Text::body(description).tone(TextTone::Secondary).alignment(TextAlignment::Center))
 }
 
 pub(super) struct CachedPicker {
@@ -360,11 +372,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn loading_catalog_reports_indeterminate_progress() {
+        for (language, discover, updates) in [
+            (Language::English, "Loading applications…", "Checking for updates…"),
+            (Language::Japanese, "アプリを読み込んでいます…", "アップデートを確認しています…"),
+        ] {
+            for theme in [Theme::MATERIAL_LIGHT, Theme::MATERIAL_DARK] {
+                let mut app = store();
+                app.ui = Rc::new(StoreUi::new(language));
+                app.catalog = CatalogStatus::Loading;
+                for (selection, label) in [(SELECTION_ALL, discover), (SELECTION_UPDATES, updates)] {
+                    app.selection.set(selection.into());
+                    for width in [540.0, 1080.0] {
+                        for motion in [theme.motion, theme.motion.reduced()] {
+                            let mut current_theme = theme;
+                            current_theme.motion = motion;
+                            let (list, nodes, redraw) = paint_with_redraw(&app, width, &current_theme);
+                            assert!(list.commands().iter().any(|draw| matches!(
+                                draw, DrawCommand::DrawText { command } if command.text == label
+                            )));
+                            let mut progress = nodes.iter().filter(|node| node.role == AccessibilityRole::ProgressIndicator);
+                            let indicator = progress.next().expect("a loading catalog must expose indeterminate progress");
+                            assert!(progress.next().is_none());
+                            assert_eq!(indicator.label.as_deref(), Some(label));
+                            assert_eq!(indicator.numeric_value, None);
+                            assert_eq!(indicator.numeric_minimum, None);
+                            assert_eq!(indicator.numeric_maximum, None);
+                            assert_eq!(indicator.bounds.size.width, indicator.bounds.size.height);
+                            assert!(indicator.bounds.size.width > 0.0);
+                            assert_eq!(nodes.iter().filter(|node| node.label.as_deref() == Some(label)).count(), 1);
+                            assert_eq!(redraw.deadline().is_some(), !motion.fast.duration.is_zero());
+                        }
+                    }
+                }
+                app.selection.set(SELECTION_INSTALLED.into());
+                assert!(paint(&app, 1080.0, &theme).1.iter().all(|node| node.role != AccessibilityRole::ProgressIndicator));
+                app.selection.set(SELECTION_ALL.into());
+                app.catalog = CatalogStatus::Failed;
+                assert!(paint(&app, 1080.0, &theme).1.iter().all(|node| node.role != AccessibilityRole::ProgressIndicator));
+            }
+        }
+    }
+
     fn paint(
         app: &AppStoreApp,
         width: f32,
         theme: &Theme,
     ) -> (DisplayList, Vec<AccessibilityNode>) {
+        let (list, nodes, _) = paint_with_redraw(app, width, theme);
+        (list, nodes)
+    }
+
+    fn paint_with_redraw(
+        app: &AppStoreApp,
+        width: f32,
+        theme: &Theme,
+    ) -> (DisplayList, Vec<AccessibilityNode>, viewkit::view::RedrawSchedule) {
+        let mut redraw = viewkit::view::RedrawSchedule::new();
         let mut list = DisplayList::new();
         let mut nodes = Vec::new();
         let mut text = TextMeasurer::new();
@@ -373,9 +438,10 @@ mod tests {
             bounds,
             &mut PaintContext::new(&mut list, theme, &theme.typography, &mut text)
                 .with_viewport_bounds(bounds)
-                .with_accessibility_nodes(&mut nodes),
+                .with_accessibility_nodes(&mut nodes)
+                .with_redraw_schedule(&mut redraw),
         );
-        (list, nodes)
+        (list, nodes, redraw)
     }
     fn release() -> CatalogRelease {
         CatalogRelease {
