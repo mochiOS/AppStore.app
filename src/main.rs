@@ -905,6 +905,42 @@ fn refresh_installed_packages(packages: &State<Vec<InstalledPackage>>) -> Result
     Ok(())
 }
 
+/// Refreshes the installed package list when the window regains focus, so
+/// packages installed or removed by the `pkg` CLI appear without reopening
+/// App Store. The view is zero-sized and never consumes the event.
+struct RefreshOnActivate {
+    installed_packages: State<Vec<InstalledPackage>>,
+    inventory: State<PackageInventory>,
+}
+
+impl View for RefreshOnActivate {
+    fn measure(&self, _constraints: Constraints, _context: &mut MeasureContext<'_>) -> Size {
+        Size::ZERO
+    }
+
+    fn paint(&self, _bounds: Rect, _context: &mut PaintContext<'_>) {}
+
+    fn handle_event(
+        &self,
+        _bounds: Rect,
+        event: &ViewEvent,
+        _context: &mut EventContext<'_>,
+    ) -> EventResult {
+        if matches!(event, ViewEvent::FocusChanged { focused: true })
+            && !matches!(self.inventory.get(), PackageInventory::Loading)
+        {
+            match query_installed_packages() {
+                Ok(packages) => {
+                    self.installed_packages.set(packages);
+                    self.inventory.set(PackageInventory::Ready);
+                }
+                Err(message) => self.inventory.set(PackageInventory::Failed(message)),
+            }
+        }
+        EventResult::Ignored
+    }
+}
+
 fn mutate_package(
     path: &str,
     mutation: PackageMutation,
@@ -1347,6 +1383,8 @@ fn detail(
     let browsing_library = query.trim().is_empty()
         && matches!(selected_page.as_str(), SELECTION_INSTALLED | SELECTION_UPDATES);
     let page_title = ui::page_title(ui.language, &selected_page, &query);
+    let refresh_packages = installed_packages.clone();
+    let refresh_inventory = inventory.clone();
     let content = match catalog {
         CatalogStatus::Ready(storefront) if selected_app.get().is_some() => {
             let selected = selected_app.get().unwrap_or_default();
@@ -1444,7 +1482,11 @@ fn detail(
     let page = VStack::new()
         .alignment(StackAlignment::Stretch)
         .gap(StackGap::None)
-        .child(Toolbar::new(toolbar));
+        .child(Toolbar::new(toolbar))
+        .child(RefreshOnActivate {
+            installed_packages: refresh_packages,
+            inventory: refresh_inventory,
+        });
     let scroll = if is_detail {
         ui.detail_scroll.clone()
     } else {
