@@ -285,7 +285,7 @@ mod tests {
     fn package_actions_stay_disabled_until_the_inventory_is_available() {
         let app = store();
         app.selected_app.set(Some("org.example.notes".into()));
-        app.release_status.set(ReleaseStatus::Ready(release()));
+        app.release_status.set(ReleaseStatus::Ready(release(), vec![]));
         app.inventory.set(PackageInventory::Loading);
         let (_, nodes) = paint(&app, 1080.0, &Theme::MATERIAL_LIGHT);
         assert!(nodes.iter().any(|node| node.label.as_deref() == Some("Checking…") && !node.enabled));
@@ -590,7 +590,7 @@ mod tests {
         let release = release();
         app.selected_app.set(Some(release.bundle_id.clone()));
         app.release_status
-            .set(ReleaseStatus::Ready(release.clone()));
+            .set(ReleaseStatus::Ready(release.clone(), vec![]));
         app.install_status.set(InstallStatus::Downloading {
             bundle_id: release.bundle_id.clone(),
         });
@@ -680,7 +680,7 @@ mod tests {
             built_in: true,
             removable: false,
         }]);
-        app.release_status.set(ReleaseStatus::Ready(release()));
+        app.release_status.set(ReleaseStatus::Ready(release(), vec![]));
         let (_, nodes) = paint(&app, 480.0, &Theme::LIGHT);
         assert!(!nodes.iter().any(|n| n.label.as_deref() == Some("Remove")));
         assert!(
@@ -690,6 +690,7 @@ mod tests {
         );
         app.installed_packages.set(Vec::new());
         app.release_status.set(ReleaseStatus::Unavailable {
+            stops: vec![],
             bundle_id: "org.example.notes".into(),
         });
         let (_, nodes) = paint(&app, 480.0, &Theme::LIGHT);

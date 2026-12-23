@@ -5,6 +5,8 @@ pub(crate) const PRODUCTION_API_BASE_URL: &str = "https://store.mochios.org/api/
 #[derive(Debug, Deserialize)]
 pub(crate) struct Storefront {
     #[serde(default)]
+    pub withdrawals: Vec<Withdrawal>,
+    #[serde(default)]
     pub sections: Vec<StorefrontSection>,
     #[serde(default)]
     pub categories: Vec<StorefrontCategory>,
@@ -56,4 +58,13 @@ pub(crate) struct ReleaseResponse {
     pub bundle_id: String,
     #[serde(default)]
     pub releases: Vec<CatalogRelease>,
+    #[serde(default)]
+    pub withdrawals: Vec<Withdrawal>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Withdrawal {
+    pub bundle_id: String,
+    pub version: String,
+    pub fixed_version: Option<String>,
 }

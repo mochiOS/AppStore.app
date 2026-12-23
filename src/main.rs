@@ -112,6 +112,7 @@ impl View for StoreSearch {
 
 #[derive(Clone)]
 struct PendingRelease {
+    beta: bool,
     request_id: u64,
     bundle_id: String,
 }
@@ -146,8 +147,8 @@ struct InstalledPackage {
 enum ReleaseStatus {
     Idle,
     Loading { bundle_id: String },
-    Ready(CatalogRelease),
-    Unavailable { bundle_id: String },
+    Ready(CatalogRelease, Vec<catalog::Withdrawal>),
+    Unavailable { bundle_id: String, stops: Vec<catalog::Withdrawal> },
     Failed { bundle_id: String, message: String },
 }
 
@@ -180,6 +181,10 @@ fn compatible_release(
     response: ReleaseResponse,
     expected_bundle_id: &str,
 ) -> Result<Option<CatalogRelease>, String> {
+    select_channel(response, expected_bundle_id, false)
+}
+
+fn select_channel(response: ReleaseResponse, expected_bundle_id: &str, beta: bool) -> Result<Option<CatalogRelease>, String> {
     if response.bundle_id != expected_bundle_id {
         return Err(String::from(
             "The release response did not match this application.",
@@ -196,6 +201,8 @@ fn compatible_release(
     if release.bundle_id != expected_bundle_id
         || release.release_id.trim().is_empty()
         || release.version.trim().is_empty()
+        || release.version.contains("-beta.") != beta
+        || response.withdrawals.iter().any(|w| w.bundle_id == expected_bundle_id && w.version == release.version)
         || release.architecture.as_deref() != Some("x86_64")
         || release.abi.as_deref() != Some("mochios-1")
         || !(32..=api::MAX_PACKAGE_BYTES as i64).contains(&release.size)
@@ -206,6 +213,10 @@ fn compatible_release(
         ));
     }
     Ok(Some(release))
+}
+
+fn beta_sequence(label: &str) -> Option<&str> {
+    label.strip_prefix("beta.").filter(|s| !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn version_is_newer(candidate: &str, installed: &str) -> bool {
@@ -236,7 +247,10 @@ fn version_is_newer(candidate: &str, installed: &str) -> bool {
         std::cmp::Ordering::Less => false,
         std::cmp::Ordering::Equal => match (candidate_suffix, installed_suffix) {
             (None, Some(_)) => true,
-            (Some(candidate), Some(installed)) => candidate > installed,
+            (Some(candidate), Some(installed)) => match (beta_sequence(candidate), beta_sequence(installed)) {
+                (Some(a), Some(b)) => (a.len(), a) > (b.len(), b),
+                _ => candidate > installed,
+            },
             _ => false,
         },
     }
@@ -252,14 +266,17 @@ fn installed_package<'a>(
 }
 
 fn set_release_result(
+    beta: bool,
     bundle_id: &str,
     result: Result<ReleaseResponse, ApiError>,
     release_status: &State<ReleaseStatus>,
 ) {
+    let withdrawals = result.as_ref().map(|r| r.withdrawals.clone()).unwrap_or_default();
     let status = match result {
-        Ok(response) => match compatible_release(response, bundle_id) {
-            Ok(Some(release)) => ReleaseStatus::Ready(release),
+        Ok(response) => match select_channel(response, bundle_id, beta) {
+            Ok(Some(release)) => ReleaseStatus::Ready(release, withdrawals),
             Ok(None) => ReleaseStatus::Unavailable {
+                stops: withdrawals,
                 bundle_id: bundle_id.to_string(),
             },
             Err(message) => ReleaseStatus::Failed {
@@ -282,22 +299,27 @@ fn open_app(
     pending_release: &State<Option<PendingRelease>>,
 ) {
     selected_app.set(Some(bundle_id.to_string()));
+    request_channel(bundle_id, false, release_status, pending_release);
+}
+
+fn request_channel(bundle_id: &str, beta: bool, release_status: &State<ReleaseStatus>, pending_release: &State<Option<PendingRelease>>) {
     release_status.set(ReleaseStatus::Loading {
         bundle_id: bundle_id.to_string(),
     });
     let request_id = next_request_id(RELEASE_REQUEST_PREFIX);
-    match api::start_release_request(request_id, bundle_id) {
+    match api::channel_request(beta, request_id, bundle_id) {
         Ok(DataRequest::Pending) => pending_release.set(Some(PendingRelease {
+            beta,
             request_id,
             bundle_id: bundle_id.to_string(),
         })),
         Ok(DataRequest::Ready(response)) => {
             pending_release.set(None);
-            set_release_result(bundle_id, Ok(response), release_status);
+            set_release_result(beta, bundle_id, Ok(response), release_status);
         }
         Err(error) => {
             pending_release.set(None);
-            set_release_result(bundle_id, Err(error), release_status);
+            set_release_result(beta, bundle_id, Err(error), release_status);
         }
     }
 }
@@ -1007,6 +1029,7 @@ fn start_install(
 }
 
 fn app_detail(
+    pending_release: State<Option<PendingRelease>>,
     app: &CatalogApp,
     icons: &[LoadedIcon],
     release_status: State<ReleaseStatus>,
@@ -1017,7 +1040,7 @@ fn app_detail(
     ui: &Rc<StoreUi>,
 ) -> VStack {
     let release = match release_status.get() {
-        ReleaseStatus::Ready(release) if release.bundle_id == app.bundle_id => Some(release),
+        ReleaseStatus::Ready(release, _) if release.bundle_id == app.bundle_id => Some(release),
         _ => None,
     };
     let installed = installed_package(&installed_packages.get(), &app.bundle_id).cloned();
@@ -1067,7 +1090,7 @@ fn app_detail(
         .button(format!("install:{}", app.bundle_id), button_label)
         .style(ButtonStyle::Accent)
         .enabled(button_enabled);
-    if button_enabled && let Some(release) = release {
+    if button_enabled && let Some(release) = release.clone() {
         let install_app = app.clone();
         let install_pending = pending_install.clone();
         let install_status = install_status.clone();
@@ -1108,7 +1131,7 @@ fn app_detail(
             ReleaseStatus::Loading { ref bundle_id } if bundle_id == &app.bundle_id => {
                 Some(String::from(ui.text("Checking compatibility…", "互換性を確認しています…")))
             }
-            ReleaseStatus::Unavailable { ref bundle_id } if bundle_id == &app.bundle_id => {
+            ReleaseStatus::Unavailable { ref bundle_id, .. } if bundle_id == &app.bundle_id => {
                 Some(String::from(
                     ui.text("No x86_64 release compatible with this version of mochiOS is available.", "このバージョンのmochiOSに対応するx86_64向けリリースがありません。"),
                 ))
@@ -1124,7 +1147,17 @@ fn app_detail(
         .alignment(StackAlignment::Center)
         .gap(StackGap::Small)
         .child(get_button);
-    if let Some(installed) = installed.filter(|package| package.removable) {
+    for (beta, title) in [(false, "Stable"), (true, "Beta")] {
+        let id = app.bundle_id.clone();
+        let status = release_status.clone();
+        let pending = pending_release.clone();
+        let selected = release.as_ref().is_some_and(|r| r.version.contains("-beta.") == beta);
+        actions = actions.child(ui.button(format!("channel:{id}:{title}"), title)
+            .style(ButtonStyle::Standard)
+            .enabled(!selected && pending.get().is_none() && pending_install.get().is_none())
+            .on_click(move || request_channel(&id, beta, &status, &pending)));
+    }
+    if let Some(installed) = installed.clone().filter(|package| package.removable) {
         let remove_status = install_status.clone();
         let remove_packages = installed_packages.clone();
         let bundle_id = app.bundle_id.clone();
@@ -1188,6 +1221,15 @@ fn app_detail(
                         .flex_shrink(1.0),
                 ),
         );
+    if let (Some(current), ReleaseStatus::Ready(_, stops) | ReleaseStatus::Unavailable { stops, .. }) = (&installed, release_status.get())
+        && let Some(stop) = stops.iter().find(|w| w.bundle_id == app.bundle_id && w.version == current.version)
+    {
+        let mut notice = String::from(ui.text("Installed version withdrawn.", "インストール済みの版は配布停止中です。"));
+        if let Some(fixed) = &stop.fixed_version {
+            notice.push_str(&format!(" {} {fixed}", ui.text("Fixed in", "修正版")));
+        }
+        content = content.child(Text::metadata(notice));
+    }
     if let Some(message) = status_message {
         let failed = matches!(install_status.get(), InstallStatus::Failed { ref bundle_id, .. } if bundle_id == &app.bundle_id)
             || matches!(release_status.get(), ReleaseStatus::Failed { ref bundle_id, .. } if bundle_id == &app.bundle_id);
@@ -1286,6 +1328,22 @@ fn library_content(
             ui.text("Installed applications could not be loaded.", "インストール済みのアプリを読み込めませんでした。"),
             error,
         ));
+    }
+    let mut withdrawn = false;
+    for stop in &storefront.withdrawals {
+        if let Some(package) = installed_package(installed_packages, &stop.bundle_id)
+            && package.version == stop.version
+        {
+            withdrawn = true;
+            let mut notice = format!("{} {} · {}", package.name, stop.version, ui.text("Distribution stopped", "配布停止中"));
+            if let Some(fixed) = &stop.fixed_version {
+                notice.push_str(&format!(" · {} {fixed}", ui.text("Fixed in", "修正版")));
+            }
+            content = content.child(Text::body(notice));
+        }
+    }
+    if withdrawn && apps.is_empty() && other_packages.is_empty() {
+        return content;
     }
     if apps.is_empty() && other_packages.is_empty() {
         return content.child(ui::status_content(
@@ -1390,6 +1448,7 @@ fn detail(
             let selected = selected_app.get().unwrap_or_default();
             match catalog_app(storefront, &selected) {
                 Some(app) => app_detail(
+                    pending_release.clone(),
                     app,
                     &icons.get(),
                     release_status.clone(),
@@ -1441,7 +1500,7 @@ fn detail(
             if browsing_library && selected_page == SELECTION_INSTALLED =>
         {
             library_content(
-                &Storefront { sections: Vec::new(), categories: Vec::new() },
+                &Storefront { sections: Vec::new(), categories: Vec::new(), withdrawals: Vec::new() },
                 &selected_page,
                 &icons.get(),
                 &installed_packages.get(),
@@ -1690,7 +1749,7 @@ impl App for AppStoreApp {
                 return false;
             };
             self.pending_release.set(None);
-            set_release_result(&pending.bundle_id, result, &self.release_status);
+            set_release_result(pending.beta, &pending.bundle_id, result, &self.release_status);
             return true;
         }
         if request_id & REQUEST_KIND_MASK == RELEASE_REQUEST_PREFIX {
@@ -1868,6 +1927,8 @@ mod tests {
 
     #[test]
     fn update_versions_are_compared_numerically() {
+        assert!(version_is_newer("1.0.0-beta.10", "1.0.0-beta.9"));
+        assert!(!version_is_newer("1.0.0-beta.9", "1.0.0-beta.10"));
         assert!(version_is_newer("1.10.0", "1.9.9"));
         assert!(version_is_newer("2.0", "1.99.99"));
         assert!(version_is_newer("1.0.0", "1.0.0-beta.1"));
@@ -1935,6 +1996,16 @@ mod tests {
         assert_eq!(development.len(), 1);
         assert_eq!(development[0].1.len(), 1);
         assert!(grouped_apps(&storefront, "", Some("Productivity")).is_empty());
+    }
+
+    #[test]
+    fn channels_and_withdrawals_are_separate() {
+        let response = |version: &str, stops: &str| -> ReleaseResponse {
+            serde_json::from_str(&format!(r#"{{"bundle_id":"a.b","releases":[{{"bundle_id":"a.b","release_id":"r","version":"{version}","architecture":"x86_64","abi":"mochios-1","size":512,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}],"withdrawals":{stops}}}"#)).unwrap()
+        };
+        assert!(super::select_channel(response("1.0.0-beta.1", "[]"), "a.b", true).is_ok());
+        assert!(compatible_release(response("1.0.0-beta.1", "[]"), "a.b").is_err());
+        assert!(compatible_release(response("1.0.0", r#"[{"bundle_id":"a.b","version":"1.0.0"}]"#), "a.b").is_err());
     }
 
     #[test]

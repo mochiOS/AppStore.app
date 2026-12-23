@@ -95,16 +95,22 @@ pub(crate) fn finish_icon_request(_message: &[u8]) -> Option<(u64, Result<Vec<u8
     None
 }
 
-pub(crate) fn start_release_request(
+pub(crate) fn start_release_request(id: u64, bundle: &str) -> Result<DataRequest<ReleaseResponse>, ApiError> {
+    channel_request(false, id, bundle)
+}
+
+pub(crate) fn channel_request(
+    beta: bool,
     _request_id: u64,
     bundle_id: &str,
 ) -> Result<DataRequest<ReleaseResponse>, ApiError> {
     let base_url = std::env::var("APPSTORE_API_BASE_URL")
         .unwrap_or_else(|_| PRODUCTION_API_BASE_URL.to_string());
     let url = format!(
-        "{}/apps/{}/releases?architecture=x86_64&abi=mochios-1",
+        "{}/apps/{}/releases?architecture=x86_64&abi=mochios-1&channel={}",
         base_url.trim_end_matches('/'),
         encode_component(bundle_id),
+        if beta { "beta" } else { "stable" },
     );
     let bytes = curl(&url, "15", "1048576", false, None)?;
     serde_json::from_slice(&bytes)
@@ -128,10 +134,11 @@ pub(crate) fn start_package_request(
     let base_url = std::env::var("APPSTORE_API_BASE_URL")
         .unwrap_or_else(|_| PRODUCTION_API_BASE_URL.to_string());
     let url = format!(
-        "{}/apps/{}/download?version={}&architecture=x86_64&abi=mochios-1",
+        "{}/apps/{}/download?version={}&architecture=x86_64&abi=mochios-1&channel={}",
         base_url.trim_end_matches('/'),
         encode_component(bundle_id),
         encode_component(version),
+        if version.contains("-beta.") { "beta" } else { "stable" },
     );
     let end = offset
         .checked_add(length)
