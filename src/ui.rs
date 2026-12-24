@@ -238,6 +238,15 @@ pub(super) struct StoreLayout {
     pub(super) compact: VStack,
 }
 impl StoreLayout {
+    const MAX_WIDTH: f32 = 1180.0;
+
+    fn centered(mut bounds: Rect) -> Rect {
+        let width = bounds.size.width.min(Self::MAX_WIDTH);
+        bounds.origin.x += (bounds.size.width - width) * 0.5;
+        bounds.size.width = width;
+        bounds
+    }
+
     fn content(&self, width: f32, theme: &Theme) -> &dyn View {
         if width >= theme.layout.compact_window_width {
             &self.wide
@@ -248,10 +257,15 @@ impl StoreLayout {
 }
 impl View for StoreLayout {
     fn measure(&self, c: Constraints, context: &mut MeasureContext<'_>) -> Size {
-        self.content(c.maximum.width, context.theme)
-            .measure(c, context)
+        let mut inner = c;
+        inner.maximum.width = c.maximum.width.min(Self::MAX_WIDTH);
+        inner.minimum.width = c.minimum.width.min(inner.maximum.width);
+        let mut size = self.content(inner.maximum.width, context.theme).measure(inner, context);
+        size.width = size.width.max(c.minimum.width);
+        size
     }
     fn paint(&self, bounds: Rect, context: &mut PaintContext<'_>) {
+        let bounds = Self::centered(bounds);
         self.content(bounds.size.width, context.theme)
             .paint(bounds, context);
     }
@@ -261,6 +275,7 @@ impl View for StoreLayout {
         event: &ViewEvent,
         context: &mut EventContext<'_>,
     ) -> EventResult {
+        let bounds = Self::centered(bounds);
         self.content(bounds.size.width, context.theme())
             .handle_event(bounds, event, context)
     }
@@ -294,7 +309,7 @@ mod tests {
             pending_release: State::new(None),
             pending_install: State::new(None),
             icons: State::new(Vec::new()),
-            pending_icons: Vec::new(),
+            media: media::Queue::default(),
             installed_packages: State::new(Vec::new()),
             inventory: State::new(PackageInventory::Ready),
             inventory_subscription: None,

@@ -4,6 +4,7 @@ mod api;
 #[path = "preview_api.rs"]
 mod api;
 mod catalog;
+mod media;
 mod ui;
 mod standard_apps;
 mod setup_progress;
@@ -42,6 +43,7 @@ struct StoreUi {
     search: TextFieldInteractionState,
     categories: RefCell<Option<ui::CachedPicker>>,
     channel: RefCell<Option<ui::Channel>>,
+    featured: State<usize>,
     browse_scroll: ScrollState,
     detail_scroll: ScrollState,
     buttons: RefCell<BTreeMap<String, ButtonInteractionState>>,
@@ -55,6 +57,7 @@ impl StoreUi {
             search: TextFieldInteractionState::new(),
             categories: RefCell::default(),
             channel: RefCell::default(),
+            featured: State::new(0),
             browse_scroll: ScrollState::new(),
             detail_scroll: ScrollState::new(),
             buttons: RefCell::default(),
@@ -158,9 +161,9 @@ enum ReleaseStatus {
 enum InstallStatus {
     Idle,
     Downloading { bundle_id: String },
-    Installing { bundle_id: String },
+    Installing { bundle_id: String, _worker: Rc<UiSubscription> },
     Removing { bundle_id: String },
-    Installed { bundle_id: String },
+    Installed { bundle_id: String, updated: bool },
     Removed { bundle_id: String },
     Failed { bundle_id: String, message: String },
 }
@@ -348,7 +351,7 @@ fn app_tile(
     installed_packages: &[InstalledPackage],
     ui: &Rc<StoreUi>,
 ) -> ListRow {
-    let installed = installed_package(installed_packages, &app.bundle_id).is_some();
+    let installed = installed_package(installed_packages, &app.bundle_id);
     let bundle_id = app.bundle_id.clone();
     let scroll = ui.detail_scroll.clone();
     let description = app.subtitle.as_deref().filter(|s| !s.trim().is_empty())
@@ -361,8 +364,12 @@ fn app_tile(
     .subtitle(description)
     .single_line(true)
     .trailing_symbol(SymbolName::ChevronRight);
-    if installed {
-        row = row.trailing(ui.text("Installed", "インストール済み"));
+    if let Some(package) = installed {
+        row = row.trailing(if version_is_newer(&app.version, &package.version) {
+            ui.text("Update", "アップデート")
+        } else {
+            ui.text("Installed", "インストール済み")
+        });
     }
     row.on_select(move || {
         scroll.reset();
@@ -437,7 +444,7 @@ fn section_view(
         .alignment(StackAlignment::Stretch)
         .gap(StackGap::Small)
         .child(heading)
-        .child(AdaptiveGrid::new(280.0, 68.0).fill_columns()
+        .child(AdaptiveGrid::new(336.0, 86.0).fill_columns()
             .spacing(Theme::current().spacing.large, Theme::current().spacing.small)
             .children(apps.into_iter().map(|app| {
             app_tile(
@@ -509,6 +516,36 @@ fn catalog_content(
         content = content.child(Text::caption(subtitle).tone(TextTone::Secondary));
     }
     if !searching && category.is_none() {
+        let picks: Vec<_> = storefront.sections.iter().flat_map(|s| &s.apps).take(3).collect();
+        let count = picks.len();
+        let index = ui.featured.get() % count.max(1);
+        if let Some(featured) = picks.get(index) {
+            let id = featured.bundle_id.clone();
+            let selected = selected_app.clone();
+            let status = release_status.clone();
+            let pending = pending_release.clone();
+            let scroll = ui.detail_scroll.clone();
+            content = content.child(HStack::new().alignment(StackAlignment::Center)
+                .gap(StackGap::ExtraLarge)
+                .child(app_icon(featured, icons).frame(88.0, 88.0))
+                .child(VStack::new().alignment(StackAlignment::Stretch).gap(StackGap::Small)
+                    .child(Text::metadata(ui.text("Featured", "ピックアップ")))
+                    .child(PageHeader::new(featured.name.clone()).subtitle(featured.subtitle.clone().unwrap_or_else(|| featured.developer.clone())))
+                    .layout().flex_grow(1.0).flex_shrink(1.0))
+                .child(ui.button("featured",ui.text("View", "詳細を見る")).style(ButtonStyle::Accent)
+                    .on_click(move || {
+                        scroll.reset();
+                        open_app(&id, &selected, &status, &pending);
+                    })));
+        }
+        if count > 1 {
+            let back = ui.featured.clone();
+            let next = back.clone();
+            content = content.child(HStack::new().alignment(StackAlignment::Center).gap(StackGap::Small)
+                .child(ui.button("featured-back", ui.text("Previous", "前へ")).on_click(move || back.set((index + count - 1) % count)))
+                .child(Text::metadata(format!("{} / {}", index + 1, count)))
+                .child(ui.button("featured-next", ui.text("Next", "次へ")).on_click(move || next.set((index + 1) % count))));
+        }
         let mut seen = HashSet::new();
         for section in &storefront.sections {
             let apps: Vec<_> = section
@@ -642,31 +679,41 @@ fn finish_install(
         return;
     }
 
-    install_status.set(InstallStatus::Installing {
-        bundle_id: pending.release.bundle_id.clone(),
+    // Keep the event loop painting while the broker waits for user consent.
+    let bundle_id = pending.release.bundle_id.clone();
+    let id = bundle_id.clone();
+    let updated = pending.mutation == PackageMutation::Update;
+    let packages = installed_packages.clone();
+    let status = install_status.clone();
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let worker = UiSubscription::new(move || {
+        if let Ok(result) = receiver.try_recv() {
+            status.set(match result.and_then(|()| refresh_installed_packages(&packages)) {
+                Ok(()) => {
+                    InstallStatus::Installed { bundle_id: id.clone(), updated }
+                }
+                Err(message) => InstallStatus::Failed { bundle_id: id.clone(), message },
+            });
+        }
     });
-    let result = mutate_package(
-        &pending.path,
-        pending.mutation,
-        &pending.release,
-        digest.into(),
-    );
-    let _ = fs::remove_file(&pending.path);
-    match result {
-        Ok(()) => match refresh_installed_packages(installed_packages) {
-            Ok(()) => install_status.set(InstallStatus::Installed {
-                bundle_id: pending.release.bundle_id,
-            }),
-            Err(message) => install_status.set(InstallStatus::Failed {
-                bundle_id: pending.release.bundle_id,
-                message,
-            }),
-        },
-        Err(message) => install_status.set(InstallStatus::Failed {
-            bundle_id: pending.release.bundle_id,
-            message,
-        }),
-    }
+    let path = pending.path.clone();
+    let started = worker.map_err(|e| e.to_string()).and_then(|worker| {
+        let notify = worker.notifier();
+        std::thread::Builder::new().name("store-install".into()).spawn(move || {
+            let result = mutate_package(&pending.path, pending.mutation, &pending.release, digest.into());
+            let _ = fs::remove_file(&pending.path);
+            let _ = sender.send(result);
+            notify.notify();
+        }).map_err(|e| e.to_string())?;
+        Ok(worker)
+    });
+    install_status.set(match started {
+        Ok(worker) => InstallStatus::Installing { bundle_id, _worker: Rc::new(worker) },
+        Err(message) => {
+            let _ = fs::remove_file(path);
+            InstallStatus::Failed { bundle_id, message }
+        }
+    });
 }
 
 fn consume_package_chunk(
@@ -851,6 +898,7 @@ fn refresh_installed_packages(packages: &State<Vec<InstalledPackage>>) -> Result
 /// packages installed or removed by the `pkg` CLI appear without reopening
 /// App Store. The view is zero-sized and never consumes the event.
 struct RefreshOnActivate {
+    operation: State<InstallStatus>,
     installed_packages: State<Vec<InstalledPackage>>,
     inventory: State<PackageInventory>,
 }
@@ -869,6 +917,7 @@ impl View for RefreshOnActivate {
         _context: &mut EventContext<'_>,
     ) -> EventResult {
         if matches!(event, ViewEvent::FocusChanged { focused: true })
+            && !matches!(self.operation.get(), InstallStatus::Installing { .. })
             && !matches!(self.inventory.get(), PackageInventory::Loading)
         {
             match query_installed_packages() {
@@ -977,7 +1026,7 @@ fn app_detail(
         InstallStatus::Downloading { ref bundle_id } if bundle_id == &app.bundle_id => {
             (ui.text("Downloading", "ダウンロード中"), false)
         }
-        InstallStatus::Installing { ref bundle_id } if bundle_id == &app.bundle_id => {
+        InstallStatus::Installing { ref bundle_id, .. } if bundle_id == &app.bundle_id => {
             (ui.text("Installing", "インストール中"), false)
         }
         InstallStatus::Removing { ref bundle_id } if bundle_id == &app.bundle_id => {
@@ -986,7 +1035,7 @@ fn app_detail(
         InstallStatus::Downloading { .. }
         | InstallStatus::Installing { .. }
         | InstallStatus::Removing { .. } => (ui.text("Busy", "処理中"), false),
-        InstallStatus::Installed { ref bundle_id } if bundle_id == &app.bundle_id && !has_update => {
+        InstallStatus::Installed { ref bundle_id, .. } if bundle_id == &app.bundle_id && !has_update => {
             (ui.text("Installed", "インストール済み"), false)
         }
         _ if matches!(inventory, PackageInventory::Loading) => {
@@ -1035,10 +1084,13 @@ fn app_detail(
         InstallStatus::Downloading { ref bundle_id } if bundle_id == &app.bundle_id => {
             Some(String::from(ui.text("Downloading and verifying the package…", "パッケージをダウンロードして検証しています…")))
         }
-        InstallStatus::Installing { ref bundle_id } if bundle_id == &app.bundle_id => {
-            Some(String::from(ui.text("Installing the verified package…", "検証済みのパッケージをインストールしています…")))
+        InstallStatus::Installing { ref bundle_id, .. } if bundle_id == &app.bundle_id => {
+            Some(String::from(ui.text("Download complete. Installation requires administrator confirmation.", "ダウンロード完了。管理者の確認後にインストールします。")))
         }
-        InstallStatus::Installed { ref bundle_id } if bundle_id == &app.bundle_id => {
+        InstallStatus::Installed { ref bundle_id, updated: true } if bundle_id == &app.bundle_id => {
+            Some(String::from(ui.text("The application was updated.", "アプリをアップデートしました。")))
+        }
+        InstallStatus::Installed { ref bundle_id, .. } if bundle_id == &app.bundle_id => {
             Some(String::from(ui.text("The application was installed.", "アプリをインストールしました。")))
         }
         InstallStatus::Removed { ref bundle_id } if bundle_id == &app.bundle_id => {
@@ -1077,7 +1129,7 @@ fn app_detail(
         actions = actions.child(
             ui.button(format!("remove:{}", app.bundle_id), ui.text("Remove", "削除"))
                 .style(ButtonStyle::Standard)
-                .enabled(pending_install.get().is_none())
+                .enabled(pending_install.get().is_none() && !matches!(install_status.get(), InstallStatus::Installing { .. }))
                 .on_click(move || {
                     remove_status.set(InstallStatus::Removing {
                         bundle_id: bundle_id.clone(),
@@ -1159,7 +1211,7 @@ fn app_detail(
             else { ui.text("Disable auto-updates", "自動更新を停止する") };
         content = content.child(ui.button(format!("updates:{id}"), title)
             .style(ButtonStyle::Standard)
-            .enabled(pending_install.get().is_none())
+            .enabled(pending_install.get().is_none() && !matches!(install_status.get(), InstallStatus::Installing { .. }))
             .on_click(move || {
                 if let Err(message) = mochios_package_client::set_store_updates(&id, enable)
                     .map_err(|e| e.to_string()).and_then(|_| refresh_installed_packages(&packages)) {
@@ -1202,6 +1254,24 @@ fn app_detail(
                 Language::Japanese => format!("ダウンロード済み {percent:.0}%"),
                 Language::English => format!("Downloaded {percent:.0}%"),
             }));
+    }
+    if let Some(r) = &release {
+        let key = media::prefix(r);
+        let mut shots = icons.iter().filter(|i| i.bundle_id.starts_with(&key)).peekable();
+        if let Some(first) = shots.peek() {
+            let hero = Image::new(first.image.clone()).content_mode(ImageContentMode::Fill)
+                .radius(viewkit::theme::CornerRadius::ExtraLarge)
+                .accessibility_label(app.name.clone()).layout().height(174.0);
+            content = VStack::new().alignment(StackAlignment::Stretch).gap(StackGap::Large)
+                .child(hero).child(content)
+                .child(Text::styled(ui.text("Screenshots", "スクリーンショット"), TextRole::TitleSmall))
+                .child(AdaptiveGrid::new(300.0, 204.0).fill_columns()
+                    .spacing(Theme::current().spacing.large, Theme::current().spacing.large)
+                    .children(shots.enumerate().map(|(index, shot)| Image::new(shot.image.clone())
+                        .content_mode(ImageContentMode::Fit)
+                        .radius(viewkit::theme::CornerRadius::Large)
+                        .accessibility_label(format!("{} {}", app.name, index+1)))));
+        }
     }
     content
         .child(
@@ -1491,6 +1561,7 @@ fn detail(
         page = page.child(Toolbar::new(toolbar));
     }
     let page = page.child(RefreshOnActivate {
+            operation: install_status.clone(),
             installed_packages: refresh_packages,
             inventory: refresh_inventory,
         });
@@ -1523,38 +1594,6 @@ fn decode_icon(bytes: &[u8]) -> Option<ImageData> {
     (image.width() <= MAX_ICON_DIMENSION && image.height() <= MAX_ICON_DIMENSION).then_some(image)
 }
 
-fn start_icon_requests(storefront: &Storefront) -> (Vec<LoadedIcon>, Vec<(u64, String)>) {
-    let mut loaded = Vec::new();
-    let mut pending = Vec::new();
-    let mut seen = HashSet::new();
-    let mut request_index = 1u64;
-    for section in &storefront.sections {
-        for app in &section.apps {
-            let Some(url) = app.icon.as_deref() else {
-                continue;
-            };
-            if !seen.insert(app.bundle_id.as_str()) {
-                continue;
-            }
-            let request_id = 0x4943_4f4e_0000_0000u64 | request_index;
-            request_index = request_index.saturating_add(1);
-            match api::start_icon_request(request_id, url) {
-                Ok(DataRequest::Pending) => pending.push((request_id, app.bundle_id.clone())),
-                Ok(DataRequest::Ready(bytes)) => {
-                    if let Some(image) = decode_icon(&bytes) {
-                        loaded.push(LoadedIcon {
-                            bundle_id: app.bundle_id.clone(),
-                            image,
-                        });
-                    }
-                }
-                Err(_) => {}
-            }
-        }
-    }
-    (loaded, pending)
-}
-
 struct AppStoreApp {
     ui: Rc<StoreUi>,
     setup: Rc<setup_progress::SetupProgress>,
@@ -1569,7 +1608,7 @@ struct AppStoreApp {
     pending_release: State<Option<PendingRelease>>,
     pending_install: State<Option<PendingInstall>>,
     icons: State<Vec<LoadedIcon>>,
-    pending_icons: Vec<(u64, String)>,
+    media: media::Queue,
     installed_packages: State<Vec<InstalledPackage>>,
     inventory: State<PackageInventory>,
     inventory_subscription: Option<UiSubscription>,
@@ -1594,7 +1633,7 @@ impl App for AppStoreApp {
             pending_release: State::new(None),
             pending_install: State::new(None),
             icons: State::new(Vec::new()),
-            pending_icons: Vec::new(),
+            media: media::Queue::default(),
             installed_packages: State::new(Vec::new()),
             inventory: State::new(PackageInventory::Loading),
             inventory_subscription: None,
@@ -1628,10 +1667,8 @@ impl App for AppStoreApp {
         match api::start_storefront_request(request_id) {
             Ok(DataRequest::Pending) => self.pending_catalog = Some(request_id),
             Ok(DataRequest::Ready(storefront)) => {
-                let (icons, pending_icons) = start_icon_requests(&storefront);
+                self.media.catalog(&storefront, &self.icons);
                 self.catalog = CatalogStatus::Ready(storefront);
-                self.icons.set(icons);
-                self.pending_icons = pending_icons;
                 self.catalog_revision.update(|revision| *revision = revision.wrapping_add(1));
             }
             Err(error) => {
@@ -1653,10 +1690,8 @@ impl App for AppStoreApp {
             self.pending_catalog = None;
             match result {
                 Ok(storefront) => {
-                    let (icons, pending_icons) = start_icon_requests(&storefront);
+                    self.media.catalog(&storefront, &self.icons);
                     self.catalog = CatalogStatus::Ready(storefront);
-                    self.icons.set(icons);
-                    self.pending_icons = pending_icons;
                 }
                 Err(error) => {
                     let _ = writeln!(std::io::stderr(), "App Store catalog: {error}");
@@ -1668,26 +1703,7 @@ impl App for AppStoreApp {
             });
             return true;
         }
-        if let Some(index) = self
-            .pending_icons
-            .iter()
-            .position(|(pending_id, _)| *pending_id == request_id)
-        {
-            let Some((_, result)) = api::finish_icon_request(message) else {
-                return false;
-            };
-            let (_, bundle_id) = self.pending_icons.swap_remove(index);
-            if let Ok(bytes) = result
-                && let Some(image) = decode_icon(&bytes)
-            {
-                self.icons.update(|icons| {
-                    if let Some(icon) = icons.iter_mut().find(|icon| icon.bundle_id == bundle_id) {
-                        icon.image = image;
-                    } else {
-                        icons.push(LoadedIcon { bundle_id, image });
-                    }
-                });
-            }
+        if self.media.handle(request_id, message, &self.icons) {
             return true;
         }
         if let Some(pending) = self.pending_release.get()
@@ -1698,6 +1714,9 @@ impl App for AppStoreApp {
             };
             self.pending_release.set(None);
             set_release_result(pending.beta, &pending.bundle_id, result, &self.release_status);
+            if let ReleaseStatus::Ready(release, _) = self.release_status.get() {
+                self.media.listing(release, &self.icons);
+            }
             return true;
         }
         if request_id & REQUEST_KIND_MASK == RELEASE_REQUEST_PREFIX {

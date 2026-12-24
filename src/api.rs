@@ -169,11 +169,12 @@ fn start_async_get(
     Ok(DataRequest::Pending)
 }
 
-pub(crate) fn finish_icon_request(message: &[u8]) -> Option<(u64, Result<Vec<u8>, ApiError>)> {
+pub(crate) fn finish_media_request(message: &[u8], listing: bool) -> Option<(u64, Result<Vec<u8>, ApiError>)> {
     finish_request(
         message,
-        MAX_ICON_BYTES,
+        if listing { MAX_RELEASE_RESPONSE_BYTES } else { MAX_ICON_BYTES * 4 },
         |content_type| {
+            if listing { return content_type.eq_ignore_ascii_case("application/json"); }
             ["image/png", "image/jpeg", "image/webp"]
                 .iter()
                 .any(|supported| content_type.eq_ignore_ascii_case(supported))

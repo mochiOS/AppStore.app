@@ -91,7 +91,7 @@ pub(crate) fn start_icon_request(
     Ok(DataRequest::Ready(output.stdout))
 }
 
-pub(crate) fn finish_icon_request(_message: &[u8]) -> Option<(u64, Result<Vec<u8>, ApiError>)> {
+pub(crate) fn finish_media_request(_message: &[u8], _listing: bool) -> Option<(u64, Result<Vec<u8>, ApiError>)> {
     None
 }
 
