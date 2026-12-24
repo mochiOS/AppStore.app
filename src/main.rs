@@ -1703,7 +1703,7 @@ impl App for AppStoreApp {
         match load_installed_packages(self.installed_packages.clone(), self.inventory.clone()) {
             Ok(subscription) => self.inventory_subscription = Some(subscription),
             Err(error) => {
-                eprintln!("App Store inventory worker: {error}");
+                let _ = writeln!(std::io::stderr(), "App Store inventory worker: {error}");
                 self.inventory.set(PackageInventory::Failed(self.ui.text(
                     "Reading installed applications could not start.",
                     "インストール済みのアプリを読み込めませんでした。",
@@ -1722,7 +1722,7 @@ impl App for AppStoreApp {
                 self.catalog_revision.update(|revision| *revision = revision.wrapping_add(1));
             }
             Err(error) => {
-                eprintln!("App Store catalog: {error}");
+                let _ = writeln!(std::io::stderr(), "App Store catalog: {error}");
                 self.catalog = CatalogStatus::Failed;
                 self.catalog_revision.update(|revision| *revision = revision.wrapping_add(1));
             }
@@ -1746,7 +1746,7 @@ impl App for AppStoreApp {
                     self.pending_icons = pending_icons;
                 }
                 Err(error) => {
-                    eprintln!("App Store catalog: {error}");
+                    let _ = writeln!(std::io::stderr(), "App Store catalog: {error}");
                     self.catalog = CatalogStatus::Failed;
                 }
             }
@@ -1872,7 +1872,7 @@ impl AppStoreApp {
 fn main() -> Result<(), ViewKitError> {
     if std::env::args().any(|argument| argument == "--install-standard-apps") {
         if let Err(error) = standard_apps::run() {
-            eprintln!("App Store setup: {error}");
+            let _ = writeln!(std::io::stderr(), "App Store setup: {error}");
             std::process::exit(1);
         }
         return Ok(());

@@ -125,7 +125,7 @@ mod native {
         for row in rows {
             match transfer(&row.package_id, None, &row.version) {
                 Ok(done) => changed |= done,
-                Err(error) => eprintln!("Deferred update of {}: {error}", row.package_id),
+                Err(error) => { let _ = writeln!(std::io::stderr(), "Deferred update of {}: {error}", row.package_id); }
             }
         }
         changed
