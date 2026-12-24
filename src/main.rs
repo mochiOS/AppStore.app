@@ -350,6 +350,13 @@ fn default_app_icon() -> Option<SvgData> {
         .clone()
 }
 
+fn local_preview() -> bool {
+    #[cfg(not(target_os = "mochios"))]
+    return api::local_catalog().is_some();
+    #[cfg(target_os = "mochios")]
+    false
+}
+
 fn app_tile(
     app: &CatalogApp,
     icons: &[LoadedIcon],
@@ -363,15 +370,16 @@ fn app_tile(
     let bundle_id = app.bundle_id.clone();
     let scroll = ui.detail_scroll.clone();
     let description = app.subtitle.as_deref().filter(|s| !s.trim().is_empty())
+        .or_else(|| app.description.lines().next().filter(|line| !line.is_empty()))
         .unwrap_or(&app.developer).to_owned();
     let mut row = ListRow::with_interaction(
         ui.interaction(format!("app:{}", app.bundle_id)),
         app.name.clone(),
     )
     .leading_view(app_icon(app, icons))
+    .artwork_size(44.0)
     .subtitle(description)
-    .single_line(true)
-    .trailing_symbol(SymbolName::ChevronRight);
+    .single_line(true);
     if let Some(package) = installed {
         row = row.trailing(if version_is_newer(&app.version, &package.version) {
             ui.text("Update", "アップデート")
@@ -453,8 +461,8 @@ fn section_view(
         .alignment(StackAlignment::Stretch)
         .gap(StackGap::Small)
         .child(heading)
-        .child(AdaptiveGrid::new(336.0, 68.0).fill_columns()
-            .spacing(Theme::current().spacing.large, Theme::current().spacing.small)
+        .child(AdaptiveGrid::new(336.0, 62.0).fill_columns()
+            .spacing(Theme::current().spacing.large, Theme::current().spacing.extra_small)
             .children(apps.into_iter().map(|app| {
             app_tile(
                 app,
@@ -531,7 +539,7 @@ fn catalog_content(
             .filter(|a| unique.insert(&a.bundle_id)).take(3).collect();
         let count = picks.len();
         let index = ui.featured.get() % count.max(1);
-        if let Some(featured) = picks.get(index).filter(|_| count > 1) {
+        if let Some(featured) = picks.get(index).filter(|_| count > 1 && !local_preview()) {
             seen.insert(featured.bundle_id.as_str());
             let id = featured.bundle_id.clone();
             let selected = selected_app.clone();
@@ -568,7 +576,7 @@ fn catalog_content(
                 continue;
             }
             content = content.child(section_view(
-                section.title.clone(),
+                if local_preview() { ui.text("Local apps", "ローカルのアプリ").into() } else { section.title.clone() },
                 section.subtitle.as_deref(),
                 apps,
                 icons,
@@ -1159,7 +1167,10 @@ fn app_detail(
                 }),
         );
     }
-    let mut facts = vec![app.developer.clone()];
+    let mut facts = Vec::new();
+    if app.subtitle.as_ref().is_some_and(|s| !s.trim().is_empty() && s != &app.developer) {
+        facts.push(app.developer.clone());
+    }
     if !app.category.trim().is_empty() {
         facts.push(app.category.clone());
     }
@@ -1198,6 +1209,12 @@ fn app_detail(
                 ),
         );
 
+    if local_preview() {
+        return content
+            .child(Text::body(app.description.clone()))
+            .child(Text::caption(format!("v{}  ·  {}", app.version,
+                ui.text("Local preview only", "ローカルプレビュー専用"))).tone(TextTone::Secondary));
+    }
     let mut controls = VStack::new().alignment(StackAlignment::Stretch)
         .gap(StackGap::Small).child(actions);
     if !facts.is_empty() {

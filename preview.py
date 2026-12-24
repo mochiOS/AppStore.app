@@ -11,12 +11,12 @@ for manifest in sorted(Path(__file__).resolve().parents[1].glob("*/manifest.toml
     package = data.get("package", {})
     info = data.get("application", {})
     icon = manifest.parent / "appicon.png"
-    if package.get("kind") != "application" or not icon.is_file() or icon.is_symlink():
+    if manifest.parent == Path(__file__).resolve().parent or package.get("kind") != "application" or not icon.is_file() or icon.is_symlink():
         continue
     bundle = package["id"]
     path = f"/api/v1/apps/{bundle}/releases/local/listing/assets/icon"
     icons[path] = str(icon)
     apps.append(dict(bundle_id=bundle, name=package["name"], version=package["version"],
                      developer=package.get("vendor", ""), description=info.get("description", ""),
-                     category="ローカル", icon=path))
-print(json.dumps(dict(sections=[dict(title="ローカルプレビュー", apps=apps)], icons=icons)))
+                     icon=path))
+print(json.dumps(dict(sections=[dict(title="", apps=apps)], icons=icons)))

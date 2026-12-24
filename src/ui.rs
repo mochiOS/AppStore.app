@@ -174,8 +174,17 @@ pub(super) fn top_bar(
             .on_click(move || navigate(target, &search, &selection, &selected_app, &ui))
     };
     let mut bar = HStack::new().alignment(StackAlignment::Center).gap(StackGap::Small)
-        .child(Text::styled("mochiOS AppStore", TextRole::TitleSmall))
-        .child(link(SELECTION_ALL));
+        .child(Text::styled("mochiOS AppStore", TextRole::TitleSmall));
+    let field = StoreSearch {
+        field: TextField::with_interaction(ui.search.clone())
+            .placeholder(ui.text("Search Apps", "アプリを検索")).leading_symbol(SymbolName::Search),
+        query: search.clone(), selected_app: selected_app.clone(),
+        scroll: ui.browse_scroll.clone(), input: ui.search.clone(),
+    }.layout().flex_grow(1.0).flex_shrink(1.0);
+    if local_preview() {
+        return bar.child(field);
+    }
+    bar = bar.child(link(SELECTION_ALL));
     if let Some(store) = storefront.filter(|s| !s.categories.is_empty()) {
         let options: Vec<_> = store.categories.iter()
             .map(|c| (c.name.clone(), category_selection(&c.name))).collect();
@@ -195,12 +204,7 @@ pub(super) fn top_bar(
         }
         if let Some(c) = slot.as_ref() { bar = bar.child(c.picker.clone()); }
     }
-    bar.child(StoreSearch {
-        field: TextField::with_interaction(ui.search.clone())
-            .placeholder(ui.text("Search Apps", "アプリを検索")).leading_symbol(SymbolName::Search),
-        query: search.clone(), selected_app: selected_app.clone(),
-        scroll: ui.browse_scroll.clone(), input: ui.search.clone(),
-    }.layout().flex_grow(1.0).flex_shrink(1.0))
+    bar.child(field)
     .child(link(SELECTION_UPDATES))
     .child(link(SELECTION_INSTALLED))
 }
