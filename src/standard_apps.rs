@@ -1,5 +1,6 @@
 //! Headless first-login Store client. It neither draws windows nor elevates
 //! itself: the existing broker owns the device queue and authorizes each plan.
+#[cfg(target_os = "mochios")]
 use mochios_package_protocol::provisioning as wire;
 use std::time::Duration;
 

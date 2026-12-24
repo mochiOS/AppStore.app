@@ -28,9 +28,21 @@ impl fmt::Display for ApiError {
     }
 }
 
+pub(crate) fn local_catalog() -> Option<String> {
+    if std::env::var_os("APPSTORE_API_BASE_URL").is_some() {
+        return None;
+    }
+    std::env::var("MOCHIOS_PREVIEW_CATALOG").ok()
+}
+
 pub(crate) fn start_storefront_request(
     _request_id: u64,
 ) -> Result<DataRequest<Storefront>, ApiError> {
+    if let Some(data) = local_catalog() {
+        return serde_json::from_str(&data)
+            .map(DataRequest::Ready)
+            .map_err(ApiError::InvalidJson);
+    }
     let base_url = std::env::var("APPSTORE_API_BASE_URL")
         .unwrap_or_else(|_| PRODUCTION_API_BASE_URL.to_string());
     let url = format!("{}/storefront", base_url.trim_end_matches('/'));
@@ -67,6 +79,14 @@ pub(crate) fn start_icon_request(
     _request_id: u64,
     url: &str,
 ) -> Result<DataRequest<Vec<u8>>, ApiError> {
+    if let Some(data) = local_catalog() {
+        let catalog: serde_json::Value = serde_json::from_str(&data).map_err(ApiError::InvalidJson)?;
+        let path = url.strip_prefix("https://preview.invalid")
+            .and_then(|key| catalog["icons"][key].as_str())
+            .ok_or_else(|| ApiError::Request("Unknown preview icon".into()))?;
+        return std::fs::read(path).map(DataRequest::Ready)
+            .map_err(|err| ApiError::Request(err.to_string()));
+    }
     if !url.starts_with("https://") {
         return Err(ApiError::Request(String::from("icon URL must use HTTPS")));
     }
@@ -104,6 +124,13 @@ pub(crate) fn channel_request(
     _request_id: u64,
     bundle_id: &str,
 ) -> Result<DataRequest<ReleaseResponse>, ApiError> {
+    if local_catalog().is_some() {
+        return Ok(DataRequest::Ready(ReleaseResponse {
+            bundle_id: bundle_id.into(),
+            releases: Vec::new(),
+            withdrawals: Vec::new(),
+        }));
+    }
     let base_url = std::env::var("APPSTORE_API_BASE_URL")
         .unwrap_or_else(|_| PRODUCTION_API_BASE_URL.to_string());
     let url = format!(

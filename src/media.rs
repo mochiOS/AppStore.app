@@ -64,6 +64,10 @@ fn screenshots(bytes: &[u8], release: &CatalogRelease) -> Vec<String> {
 
 fn api_base() -> String {
     #[cfg(not(target_os = "mochios"))]
+    if api::local_catalog().is_some() {
+        return "https://preview.invalid/api/v1".into();
+    }
+    #[cfg(not(target_os = "mochios"))]
     if let Ok(url) = std::env::var("APPSTORE_API_BASE_URL") {
         return url.trim_end_matches('/').to_string();
     }
