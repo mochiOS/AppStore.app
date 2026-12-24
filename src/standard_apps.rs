@@ -119,9 +119,24 @@ mod native {
         }
     }
 
+    pub(crate) fn update(rows: &[crate::InstalledPackage]) -> bool {
+        if p::ipc::create().is_err() { return false; }
+        let mut changed = false;
+        for row in rows {
+            match transfer(&row.package_id, None, &row.version) {
+                Ok(done) => changed |= done,
+                Err(error) => eprintln!("Deferred update of {}: {error}", row.package_id),
+            }
+        }
+        changed
+    }
+
     fn install(index: usize) -> Result<(), String> {
-        let bundle_id = wire::APPLICATIONS[index].0;
         progress(index, wire::Phase::Downloading, 0, "")?;
+        transfer(wire::APPLICATIONS[index].0, Some(index), "").map(|_| ())
+    }
+
+    fn transfer(bundle_id: &str, setup: Option<usize>, installed: &str) -> Result<bool, String> {
         let network = api::network_service().map_err(|e| e.to_string())?;
         let id = next_request_id(RELEASE_REQUEST_PREFIX);
         let response = wait(
@@ -130,8 +145,13 @@ mod native {
             api::start_release_request(id, bundle_id).map_err(|e| e.to_string())?,
             api::finish_release_request,
         )?;
-        let release = compatible_release(response, bundle_id)?
-            .ok_or_else(|| "A compatible release has not been published yet.".to_owned())?;
+        let release = if setup.is_some() {
+            compatible_release(response, bundle_id)?
+                .ok_or_else(|| "A compatible release has not been published yet.".to_owned())?
+        } else {
+            let Some(release) = crate::automatic_release(response, bundle_id, installed)? else { return Ok(false) };
+            release
+        };
 
         let mut download = Download::create()?;
         let mut hash = Sha256::new();
@@ -139,9 +159,8 @@ mod native {
         let mut offset = 0;
         let mut displayed_percent = 0;
         while offset < size {
-            let current = control(wire::Request::Claim)?;
-            if current[index].phase == wire::Phase::Complete {
-                return Ok(());
+            if let Some(index) = setup {
+                if control(wire::Request::Claim)?[index].phase == wire::Phase::Complete { return Ok(false); }
             }
             let requested = api::MAX_PACKAGE_CHUNK_BYTES.min(size - offset);
             let id = next_request_id(PACKAGE_REQUEST_PREFIX);
@@ -163,7 +182,7 @@ mod native {
             offset += bytes.len();
             let percent = (offset as u64 * 100 / size as u64) as u8;
             // Persist meaningful changes, not one fsync per network read.
-            if percent >= displayed_percent + 5 || percent == 100 {
+            if let Some(index) = setup && (percent >= displayed_percent + 5 || percent == 100) {
                 progress(index, wire::Phase::Downloading, percent, "")?;
                 displayed_percent = percent;
             }
@@ -176,6 +195,22 @@ mod native {
         if !digest_matches(&digest, &release.sha256) {
             return Err("Package SHA-256 verification failed.".into());
         }
+        let Some(index) = setup else {
+            let id = next_request_id(RELEASE_REQUEST_PREFIX);
+            let fresh = wait(id, network,
+                api::start_release_request(id, bundle_id).map_err(|e| e.to_string())?,
+                api::finish_release_request)?;
+            let Some(check) = crate::automatic_release(fresh, bundle_id, installed)? else {return Ok(false)};
+            if check.release_id != release.release_id || check.version != release.version
+                || check.sha256 != release.sha256 || check.size != release.size
+                || !crate::query_installed_packages()?.iter().any(|p| p.package_id == bundle_id
+                    && p.version == installed && p.store && p.auto_update && !p.built_in)
+            { return Ok(false); }
+            packages::apply_store_update(&download.path, packages::Expected {
+                package_id: bundle_id, version: &release.version, source_digest: digest.into(),
+            }).map_err(|e| e.to_string())?;
+            return Ok(true);
+        };
         progress(index, wire::Phase::Installing, 100, "")?;
         packages::install_standard_application(
             &download.path,
@@ -193,7 +228,7 @@ mod native {
         if rows[index].phase != wire::Phase::Complete {
             return Err("The installed package has not been activated.".into());
         }
-        Ok(())
+        Ok(true)
     }
 
     fn local_error(error: &str) -> String {
@@ -282,3 +317,6 @@ mod tests {
         assert!(run().unwrap_err().contains("requires mochiOS"));
     }
 }
+
+#[cfg(target_os = "mochios")]
+pub(crate) use native::update;

@@ -141,6 +141,8 @@ struct InstalledPackage {
     kind: String,
     built_in: bool,
     removable: bool,
+    store: bool,
+    auto_update: bool,
 }
 
 #[derive(Clone)]
@@ -175,6 +177,13 @@ fn next_request_id(prefix: u64) -> u64 {
 
 fn category_selection(name: &str) -> String {
     format!("category:{name}")
+}
+
+fn automatic_release(response: ReleaseResponse, id: &str, installed: &str) -> Result<Option<CatalogRelease>, String> {
+    if installed.contains('-') || response.withdrawals.iter().any(|w| w.bundle_id == id && w.version == installed) {
+        return Ok(None);
+    }
+    Ok(compatible_release(response, id)?.filter(|r| version_is_newer(&r.version, installed)))
 }
 
 fn compatible_release(
@@ -860,6 +869,8 @@ fn query_installed_packages() -> Result<Vec<InstalledPackage>, String> {
             version: record.version,
             kind: record.kind,
             built_in: record.flags & package_protocol::PACKAGE_FLAG_BUILT_IN != 0,
+            store: record.flags & package_protocol::PACKAGE_FLAG_STORE != 0,
+            auto_update: record.flags & package_protocol::PACKAGE_FLAG_AUTO_UPDATE != 0,
             removable: record.flags & package_protocol::PACKAGE_FLAG_REMOVABLE != 0,
         })
         .collect::<Vec<_>>();
@@ -899,7 +910,7 @@ fn load_installed_packages(
 ) -> std::io::Result<UiSubscription> {
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     let subscription = UiSubscription::new(move || {
-        if let Ok(result) = receiver.try_recv() {
+        while let Ok(result) = receiver.try_recv() {
             match result {
                 Ok(snapshot) => {
                     packages.set(snapshot);
@@ -914,8 +925,14 @@ fn load_installed_packages(
     std::thread::Builder::new()
         .name("app-store-inventory".into())
         .spawn(move || {
-            if sender.send(query_installed_packages()).is_ok() {
-                notifier.notify();
+            let initial = query_installed_packages();
+            #[cfg(target_os = "mochios")]
+            let updates: Vec<_> = initial.iter().flatten().filter(|p| p.store && p.auto_update && p.removable && !p.built_in).cloned().collect();
+            if sender.send(initial).is_err() { return; }
+            notifier.notify();
+            #[cfg(target_os = "mochios")]
+            if !updates.is_empty() && standard_apps::update(&updates) {
+                if sender.send(query_installed_packages()).is_ok() { notifier.notify(); }
             }
         })?;
     Ok(subscription)
@@ -1221,6 +1238,24 @@ fn app_detail(
                         .flex_shrink(1.0),
                 ),
         );
+    #[cfg(target_os = "mochios")]
+    if let Some(current) = installed.as_ref().filter(|p| p.store && p.removable) {
+        let id = current.package_id.clone();
+        let enable = !current.auto_update;
+        let packages = installed_packages.clone();
+        let status = install_status.clone();
+        let title = if enable { ui.text("Enable Stable auto-updates", "Stable の自動更新を有効にする") }
+            else { ui.text("Disable auto-updates", "自動更新を停止する") };
+        content = content.child(ui.button(format!("updates:{id}"), title)
+            .style(ButtonStyle::Standard)
+            .enabled(pending_install.get().is_none())
+            .on_click(move || {
+                if let Err(message) = mochios_package_client::set_store_updates(&id, enable)
+                    .map_err(|e| e.to_string()).and_then(|_| refresh_installed_packages(&packages)) {
+                    status.set(InstallStatus::Failed { bundle_id: id.clone(), message });
+                }
+            }));
+    }
     if let (Some(current), ReleaseStatus::Ready(_, stops) | ReleaseStatus::Unavailable { stops, .. }) = (&installed, release_status.get())
         && let Some(stop) = stops.iter().find(|w| w.bundle_id == app.bundle_id && w.version == current.version)
     {
@@ -2004,6 +2039,11 @@ mod tests {
             serde_json::from_str(&format!(r#"{{"bundle_id":"a.b","releases":[{{"bundle_id":"a.b","release_id":"r","version":"{version}","architecture":"x86_64","abi":"mochios-1","size":512,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}],"withdrawals":{stops}}}"#)).unwrap()
         };
         assert!(super::select_channel(response("1.0.0-beta.1", "[]"), "a.b", true).is_ok());
+        assert!(super::automatic_release(response("2.0.0", "[]"), "a.b", "1.0.0").unwrap().is_some());
+        for installed in ["2.0.0", "3.0.0", "1.0.0-beta.1"] {
+            assert!(super::automatic_release(response("2.0.0", "[]"), "a.b", installed).unwrap().is_none());
+        }
+        assert!(super::automatic_release(response("2.0.0", r#"[{"bundle_id":"a.b","version":"1.0.0"}]"#), "a.b", "1.0.0").unwrap().is_none());
         assert!(compatible_release(response("1.0.0-beta.1", "[]"), "a.b").is_err());
         assert!(compatible_release(response("1.0.0", r#"[{"bundle_id":"a.b","version":"1.0.0"}]"#), "a.b").is_err());
     }

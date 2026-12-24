@@ -303,7 +303,7 @@ mod tests {
         app.selection.set(crate::SELECTION_INSTALLED.into());
         app.installed_packages.set(vec![crate::InstalledPackage {
             package_id: "org.example.notes".into(), name: "Notes".into(),
-            version: "1.0".into(), kind: "application".into(), built_in: false, removable: true,
+            version: "1.0".into(), kind: "application".into(), built_in: false, removable: true, store: false, auto_update: false,
         }]);
         let (list, _) = paint(&app, 1000., &Theme::LIGHT);
         let labels: Vec<_> = list.commands().iter().filter_map(|command| match command {
@@ -326,7 +326,7 @@ mod tests {
                 app.installed_packages.set(vec![InstalledPackage {
                     package_id: "org.example.notes".into(), name: "Notes".into(),
                     version: "1.0.0".into(), kind: "application".into(),
-                    built_in: true, removable: false,
+                    built_in: true, removable: false, store: false, auto_update: false,
                 }]);
                 let view_bounds = Rect::new(0.0, 0.0, 1080.0, 700.0);
                 let click_sidebar = |label| {
@@ -678,7 +678,7 @@ mod tests {
             version: "1.0.0".into(),
             kind: "application".into(),
             built_in: true,
-            removable: false,
+            removable: false, store: false, auto_update: false,
         }]);
         app.release_status.set(ReleaseStatus::Ready(release(), vec![]));
         let (_, nodes) = paint(&app, 480.0, &Theme::LIGHT);
