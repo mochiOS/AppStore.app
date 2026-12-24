@@ -37,12 +37,11 @@ const REQUEST_SEQUENCE_MASK: u64 = 0x0000_0000_ffff_ffff;
 
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-type StoreView = NavigationSplitView<Scroll, Rc<VStack>>;
-
 struct StoreUi {
     language: Language,
     search: TextFieldInteractionState,
-    sidebar_scroll: ScrollState,
+    categories: RefCell<Option<ui::CachedPicker>>,
+    channel: RefCell<Option<ui::Channel>>,
     browse_scroll: ScrollState,
     detail_scroll: ScrollState,
     buttons: RefCell<BTreeMap<String, ButtonInteractionState>>,
@@ -54,7 +53,8 @@ impl StoreUi {
         Self {
             language,
             search: TextFieldInteractionState::new(),
-            sidebar_scroll: ScrollState::new(),
+            categories: RefCell::default(),
+            channel: RefCell::default(),
             browse_scroll: ScrollState::new(),
             detail_scroll: ScrollState::new(),
             buttons: RefCell::default(),
@@ -333,99 +333,6 @@ fn request_channel(bundle_id: &str, beta: bool, release_status: &State<ReleaseSt
     }
 }
 
-fn navigation(
-    storefront: Option<&Storefront>,
-    search: State<String>,
-    selection: State<String>,
-    selected_app: State<Option<String>>,
-    ui: &Rc<StoreUi>,
-) -> VStack {
-    let all_selection = selection.clone();
-    let all_selected_app = selected_app.clone();
-    let all_search = search.clone();
-    let all_ui = ui.clone();
-    let mut browse = SidebarSection::new(ui.text("Explore", "探す")).item(
-        SidebarItem::with_interaction(ui.interaction("sidebar:discover"), ui.text("Discover", "見つける"))
-            .symbol(SymbolName::Grid)
-            .selected(selection.get() == SELECTION_ALL && search.get().trim().is_empty())
-            .on_select(move || {
-                all_search.set(String::new());
-                all_ui.search.set_value(String::new());
-                all_ui.browse_scroll.reset();
-                all_selection.set(String::from(SELECTION_ALL));
-                all_selected_app.set(None);
-            }),
-    );
-    if let Some(storefront) = storefront {
-        for category in &storefront.categories {
-            let target = category_selection(&category.name);
-            let category_selection = selection.clone();
-            let category_selected_app = selected_app.clone();
-            let category_search = search.clone();
-            let category_ui = ui.clone();
-            browse = browse.item(
-                SidebarItem::with_interaction(
-                    ui.interaction(format!("sidebar:{target}")),
-                    category.name.clone(),
-                )
-                .symbol(SymbolName::Tag)
-                .selected(selection.get() == target && search.get().trim().is_empty())
-                .on_select(move || {
-                    category_search.set(String::new());
-                    category_ui.search.set_value(String::new());
-                    category_ui.browse_scroll.reset();
-                    category_selection.set(target.clone());
-                    category_selected_app.set(None);
-                }),
-            );
-        }
-    }
-    let mut library = SidebarSection::new(ui.text("Library", "ライブラリ"));
-    for (target, symbol) in [
-        (SELECTION_UPDATES, SymbolName::ArrowDownCircle),
-        (SELECTION_INSTALLED, SymbolName::Internaldrive),
-    ] {
-        let label = ui::page_title(ui.language, target, "");
-        let library_selection = selection.clone();
-        let library_selected_app = selected_app.clone();
-        let library_search = search.clone();
-        let library_ui = ui.clone();
-        library = library.item(
-            SidebarItem::with_interaction(ui.interaction(format!("sidebar:{target}")), label)
-                .symbol(symbol)
-                .selected(selection.get() == target && search.get().trim().is_empty())
-                .on_select(move || {
-                    library_search.set(String::new());
-                    library_ui.search.set_value(String::new());
-                    library_ui.browse_scroll.reset();
-                    library_selection.set(String::from(target));
-                    library_selected_app.set(None);
-                }),
-        );
-    }
-
-    VStack::new()
-        .alignment(StackAlignment::Stretch)
-        .gap(StackGap::ExtraLarge)
-        .child(
-            Padding::only(0.0, 0.0, 0.0, Theme::current().spacing.small)
-                .content(Text::styled("App Store", TextRole::TitleSmall)),
-        )
-        .child(
-            StoreSearch {
-                field: TextField::with_interaction(ui.search.clone())
-                    .placeholder(ui.text("Search Apps", "アプリを検索"))
-                    .leading_symbol(SymbolName::Search),
-                input: ui.search.clone(),
-                query: search,
-                selected_app,
-                scroll: ui.browse_scroll.clone(),
-            },
-        )
-        .child(browse)
-        .child(library)
-}
-
 fn default_app_icon() -> Option<SvgData> {
     static ICON: OnceLock<Option<SvgData>> = OnceLock::new();
     ICON.get_or_init(|| SvgData::decode(include_bytes!("../../binder/resources/appicon.svg")).ok())
@@ -442,18 +349,10 @@ fn app_tile(
     ui: &Rc<StoreUi>,
 ) -> ListRow {
     let installed = installed_package(installed_packages, &app.bundle_id).is_some();
-    let subtitle = app
-        .subtitle
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&app.category);
     let bundle_id = app.bundle_id.clone();
     let scroll = ui.detail_scroll.clone();
-    let description = if subtitle.trim().is_empty() {
-        app.developer.clone()
-    } else {
-        format!("{subtitle} · {}", app.developer)
-    };
+    let description = app.subtitle.as_deref().filter(|s| !s.trim().is_empty())
+        .unwrap_or(&app.developer).to_owned();
     let mut row = ListRow::with_interaction(
         ui.interaction(format!("app:{}", app.bundle_id)),
         app.name.clone(),
@@ -538,7 +437,9 @@ fn section_view(
         .alignment(StackAlignment::Stretch)
         .gap(StackGap::Small)
         .child(heading)
-        .child(List::new().rows(apps.into_iter().map(|app| {
+        .child(AdaptiveGrid::new(280.0, 68.0).fill_columns()
+            .spacing(Theme::current().spacing.large, Theme::current().spacing.small)
+            .children(apps.into_iter().map(|app| {
             app_tile(
                 app,
                 icons,
@@ -579,7 +480,7 @@ fn catalog_content(
             if searching {
                 ui.text("No matching applications", "一致するアプリがありません")
             } else {
-                ui.text("No applications available", "利用できるアプリがありません")
+                ui.text("No applications available", "現在、配布中のアプリはありません")
             },
             if searching {
                 ui.text("Try an application name, developer, or a different search.", "アプリ名や開発元、別のキーワードで検索してください。")
@@ -599,12 +500,14 @@ fn catalog_content(
         (Language::English, true, _) => format!("{count} {noun} for “{}”", query.trim()),
         (Language::Japanese, false, true) => format!("{count}件のアプリ"),
         (Language::English, false, true) => format!("{count} {noun}"),
-        (_, false, false) => ui.text("Applications for your mochiOS desktop", "mochiOSで使えるアプリ").into(),
+        (_, false, false) => String::new(),
     };
     let mut content = VStack::new()
         .alignment(StackAlignment::Stretch)
-        .gap(StackGap::ExtraLarge)
-        .child(Text::caption(subtitle).tone(TextTone::Secondary));
+        .gap(StackGap::ExtraLarge);
+    if !subtitle.is_empty() {
+        content = content.child(Text::caption(subtitle).tone(TextTone::Secondary));
+    }
     if !searching && category.is_none() {
         let mut seen = HashSet::new();
         for section in &storefront.sections {
@@ -1083,7 +986,7 @@ fn app_detail(
         InstallStatus::Downloading { .. }
         | InstallStatus::Installing { .. }
         | InstallStatus::Removing { .. } => (ui.text("Busy", "処理中"), false),
-        InstallStatus::Installed { ref bundle_id } if bundle_id == &app.bundle_id => {
+        InstallStatus::Installed { ref bundle_id } if bundle_id == &app.bundle_id && !has_update => {
             (ui.text("Installed", "インストール済み"), false)
         }
         _ if matches!(inventory, PackageInventory::Loading) => {
@@ -1097,12 +1000,13 @@ fn app_detail(
         _ if release.is_some() => (ui.text("Get", "入手"), true),
         _ => (ui.text("Get", "入手"), false),
     };
-    let version = release
-        .as_ref()
-        .map_or_else(|| app.version.clone(), |r| r.version.clone());
     let size = release
         .as_ref()
-        .map(|r| format!("{:.1} MiB", r.size as f64 / 1_048_576.0));
+        .map(|r| match r.size {
+            0..=1023 => format!("{} B", r.size),
+            1024..=1_048_575 => format!("{:.1} KiB", r.size as f64 / 1024.0),
+            _ => format!("{:.1} MiB", r.size as f64 / 1_048_576.0),
+        });
     let mut get_button = ui
         .button(format!("install:{}", app.bundle_id), button_label)
         .style(ButtonStyle::Accent)
@@ -1163,17 +1067,9 @@ fn app_detail(
     let mut actions = HStack::new()
         .alignment(StackAlignment::Center)
         .gap(StackGap::Small)
-        .child(get_button);
-    for (beta, title) in [(false, "Stable"), (true, "Beta")] {
-        let id = app.bundle_id.clone();
-        let status = release_status.clone();
-        let pending = pending_release.clone();
-        let selected = release.as_ref().is_some_and(|r| r.version.contains("-beta.") == beta);
-        actions = actions.child(ui.button(format!("channel:{id}:{title}"), title)
-            .style(ButtonStyle::Standard)
-            .enabled(!selected && pending.get().is_none() && pending_install.get().is_none())
-            .on_click(move || request_channel(&id, beta, &status, &pending)));
-    }
+        .child(ui::channel_picker(ui, &app.bundle_id, release_status.clone(),
+            pending_release.clone(), pending_install.get().is_some()))
+        .child(get_button.size(ButtonSize::Medium).radius(CornerRadius::Full));
     if let Some(installed) = installed.clone().filter(|package| package.removable) {
         let remove_status = install_status.clone();
         let remove_packages = installed_packages.clone();
@@ -1200,14 +1096,15 @@ fn app_detail(
                 }),
         );
     }
-    let mut information = SettingsSection::new(ui.text("Information", "アプリ情報"))
-        .row(settings_value(ui.text("Version", "バージョン"), "", version))
-        .row(settings_value(ui.text("Developer", "開発元"), "", app.developer.clone()));
+    let mut facts = Vec::new();
     if !app.category.trim().is_empty() {
-        information = information.row(settings_value(ui.text("Category", "カテゴリ"), "", app.category.clone()));
+        facts.push(app.category.clone());
+    }
+    if let Some(release) = &release {
+        facts.push(format!("v{}", release.version));
     }
     if let Some(size) = size {
-        information = information.row(settings_value(ui.text("Download Size", "ダウンロードサイズ"), "", size));
+        facts.push(size);
     }
     let mut content = VStack::new()
         .alignment(StackAlignment::Stretch)
@@ -1217,8 +1114,8 @@ fn app_detail(
                 .alignment(StackAlignment::Center)
                 .gap(StackGap::Large)
                 .child(app_icon(app, icons).frame(
-                    Theme::current().layout.avatar_size,
-                    Theme::current().layout.avatar_size,
+                    Theme::current().layout.avatar_size * 2.0,
+                    Theme::current().layout.avatar_size * 2.0,
                 ))
                 .child(
                     VStack::new()
@@ -1232,12 +1129,26 @@ fn app_detail(
                                     .unwrap_or(&app.developer),
                             ),
                         )
-                        .child(actions)
                         .layout()
                         .flex_grow(1.0)
                         .flex_shrink(1.0),
                 ),
         );
+    if app.subtitle.as_deref().is_some_and(|s| !s.trim().is_empty() && s != app.developer) {
+        content = content.child(Text::body(app.developer.clone()).tone(TextTone::Secondary));
+    }
+    let mut controls = VStack::new().alignment(StackAlignment::Stretch)
+        .gap(StackGap::Small).child(actions);
+    if !facts.is_empty() {
+        controls = controls.child(Text::body(facts.join("  ·  ")).tone(TextTone::Secondary));
+    }
+    if release.as_ref().is_some_and(|r| r.version.contains("-beta.")) {
+        controls = controls.child(Text::body(ui.text(
+            "Beta releases may contain bugs or cause data loss.",
+            "Beta は試験版です。不具合やデータの損失が発生する場合があります。",
+        )));
+    }
+    content = content.child(controls);
     #[cfg(target_os = "mochios")]
     if let Some(current) = installed.as_ref().filter(|p| p.store && p.removable) {
         let id = current.package_id.clone();
@@ -1304,7 +1215,6 @@ fn app_detail(
                     &app.description
                 })),
         )
-        .child(information)
 }
 
 fn library_content(
@@ -1470,6 +1380,7 @@ fn detail(
     ui: &Rc<StoreUi>,
 ) -> VStack {
     let is_detail = selected_app.get().is_some();
+    if !is_detail { ui.channel.borrow_mut().take(); }
     let back_selection = selected_app.clone();
     let selected_page = selection.get();
     let query = search.get();
@@ -1573,11 +1484,13 @@ fn detail(
                 .on_click(move || back_selection.set(None)),
         );
     }
-    let page = VStack::new()
+    let mut page = VStack::new()
         .alignment(StackAlignment::Stretch)
-        .gap(StackGap::None)
-        .child(Toolbar::new(toolbar))
-        .child(RefreshOnActivate {
+        .gap(StackGap::None);
+    if is_detail || selected_page != SELECTION_ALL || !query.trim().is_empty() {
+        page = page.child(Toolbar::new(toolbar));
+    }
+    let page = page.child(RefreshOnActivate {
             installed_packages: refresh_packages,
             inventory: refresh_inventory,
         });
@@ -1842,18 +1755,12 @@ impl AppStoreApp {
             &self.ui,
         );
         let page = Rc::new(detail);
-        let sidebar = Scroll::new(self.ui.sidebar_scroll.clone())
-            .axis(ScrollAxis::Vertical)
-            .content(navigation(
-                storefront,
-                self.search.clone(),
-                self.selection.clone(),
-                self.selected_app.clone(),
-                &self.ui,
-            ));
-        let wide = NavigationSplitView::new(sidebar, page.clone())
-            .detail_owns_surface(true)
-            .shows_divider(false);
+        let wide = VStack::new()
+            .alignment(StackAlignment::Stretch)
+            .gap(StackGap::None)
+            .child(Toolbar::new(ui::top_bar(storefront, self.search.clone(),
+                self.selection.clone(), self.selected_app.clone(), &self.ui)))
+            .child(page.clone().layout().flex_grow(1.0).flex_shrink(1.0));
         let compact = VStack::new()
             .alignment(StackAlignment::Stretch)
             .gap(StackGap::None)

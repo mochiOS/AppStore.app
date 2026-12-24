@@ -120,6 +120,90 @@ fn navigation_picker(
     picker
 }
 
+pub(super) struct Channel {
+    id: String,
+    enabled: bool,
+    beta: Rc<std::cell::Cell<bool>>,
+    picker: Rc<Picker>,
+}
+
+pub(super) fn channel_picker(
+    ui: &StoreUi, id: &str, status: State<ReleaseStatus>,
+    pending: State<Option<PendingRelease>>, busy: bool,
+) -> Rc<Picker> {
+    let enabled = !busy && pending.get().is_none();
+    let mut slot = ui.channel.borrow_mut();
+    let current = slot.as_ref().filter(|c| c.id == id);
+    let beta = current.map(|c| c.beta.clone()).unwrap_or_default();
+    if let ReleaseStatus::Ready(release, _) = status.get() {
+        beta.set(release.version.contains("-beta."));
+    }
+    let label = if beta.get() { "Beta" } else { "Stable" };
+    if let Some(c) = current.filter(|c| c.enabled == enabled) {
+        c.picker.set_label(label);
+        return c.picker.clone();
+    }
+    let mut menu = Picker::new(label).enabled(enabled).radius(CornerRadius::Full)
+        .accessibility_label(ui.text("Release channel", "配布チャンネル"));
+    for (flag, name) in [(false, "Stable"), (true, "Beta")] {
+        let (id, beta, status, pending) = (id.to_owned(), beta.clone(), status.clone(), pending.clone());
+        menu = menu.option(name, move || {
+            beta.set(flag);
+            request_channel(&id, flag, &status, &pending);
+        });
+    }
+    let picker = Rc::new(menu);
+    *slot = Some(Channel { id: id.to_owned(), enabled, beta, picker: picker.clone() });
+    picker
+}
+
+pub(super) fn top_bar(
+    storefront: Option<&Storefront>, search: State<String>, selection: State<String>,
+    selected_app: State<Option<String>>, ui: &Rc<StoreUi>,
+) -> HStack {
+    let current = selection.get();
+    let link = |target: &'static str| {
+        let (search, selection, selected_app, ui) =
+            (search.clone(), selection.clone(), selected_app.clone(), ui.clone());
+        ui.button(target, page_title(ui.language, target, ""))
+            .style(if current == target && search.get().is_empty() && selected_app.get().is_none() {
+                ButtonStyle::Standard
+            } else { ButtonStyle::Ghost })
+            .radius(CornerRadius::Full)
+            .on_click(move || navigate(target, &search, &selection, &selected_app, &ui))
+    };
+    let mut bar = HStack::new().alignment(StackAlignment::Center).gap(StackGap::Small)
+        .child(Text::styled("mochiOS AppStore", TextRole::TitleSmall))
+        .child(link(SELECTION_ALL));
+    if let Some(store) = storefront.filter(|s| !s.categories.is_empty()) {
+        let options: Vec<_> = store.categories.iter()
+            .map(|c| (c.name.clone(), category_selection(&c.name))).collect();
+        let mut slot = ui.categories.borrow_mut();
+        if slot.as_ref().is_none_or(|c| c.options != options) {
+            let mut menu = Picker::new(ui.text("Categories", "カテゴリー")).toolbar();
+            for (label, target) in &options {
+                let (search, selection, app, weak, target) = (search.clone(), selection.clone(),
+                    selected_app.clone(), Rc::downgrade(ui), target.clone());
+                menu = menu.option(label, move || {
+                    if let Some(ui) = weak.upgrade() {
+                        navigate(&target, &search, &selection, &app, &ui);
+                    }
+                });
+            }
+            *slot = Some(CachedPicker { options, selection: String::new(), picker: Rc::new(menu) });
+        }
+        if let Some(c) = slot.as_ref() { bar = bar.child(c.picker.clone()); }
+    }
+    bar.child(StoreSearch {
+        field: TextField::with_interaction(ui.search.clone())
+            .placeholder(ui.text("Search Apps", "アプリを検索")).leading_symbol(SymbolName::Search),
+        query: search.clone(), selected_app: selected_app.clone(),
+        scroll: ui.browse_scroll.clone(), input: ui.search.clone(),
+    }.layout().flex_grow(1.0).flex_shrink(1.0))
+    .child(link(SELECTION_UPDATES))
+    .child(link(SELECTION_INSTALLED))
+}
+
 pub(super) fn compact_navigation(
     storefront: Option<&Storefront>,
     search: State<String>,
@@ -150,7 +234,7 @@ pub(super) fn compact_navigation(
 }
 
 pub(super) struct StoreLayout {
-    pub(super) wide: StoreView,
+    pub(super) wide: VStack,
     pub(super) compact: VStack,
 }
 impl StoreLayout {
@@ -329,7 +413,7 @@ mod tests {
                     built_in: true, removable: false, store: false, auto_update: false,
                 }]);
                 let view_bounds = Rect::new(0.0, 0.0, 1080.0, 700.0);
-                let click_sidebar = |label| {
+                let click_navigation = |label| {
                     let (_, nodes) = paint(&app, 1080.0, theme);
                     let row = nodes.iter().find(|node| {
                         node.label.as_deref() == Some(label) && node.enabled
@@ -350,10 +434,10 @@ mod tests {
                         .iter().any(|draw| matches!(draw,
                             DrawCommand::DrawText { command } if command.text == text)))
                 };
-                click_sidebar(updates);
+                click_navigation(updates);
                 assert_eq!(app.selection.get(), crate::SELECTION_UPDATES);
                 assert!(has_text(&app, current));
-                click_sidebar(installed);
+                click_navigation(installed);
                 assert_eq!(app.selection.get(), SELECTION_INSTALLED);
 
                 app.selection.set(crate::SELECTION_UPDATES.into());
@@ -456,30 +540,14 @@ mod tests {
     }
 
     #[test]
-    fn pane_corner_exposes_chrome_instead_of_a_second_pane_background() {
-        let app = store();
+    fn wide_navigation_places_search_above_the_catalog() {
         for theme in [Theme::LIGHT, Theme::DARK] {
-            for detail in [false, true] {
-                app.selected_app.set(detail.then(|| "org.example.notes".into()));
-                let (list, _) = paint(&app, 1040.0, &theme);
-                let (index, rect, radii) = list.commands().iter().enumerate().find_map(|(i, cmd)| {
-                    match cmd {
-                        DrawCommand::PushRoundedCornersClip { rect, radii }
-                            if rect.origin.x == 240.0 && rect.origin.y > 0.0 => Some((i, *rect, *radii)),
-                        _ => None,
-                    }
-                }).expect("toolbar/sidebar junction must have a rounded pane");
-                assert_eq!(radii, [theme.radius.extra_large, 0.0, 0.0, 0.0]);
-                let corner = rect.origin;
-                assert!(!viewkit::continuous_corner::shape(rect, radii).contains((corner.x, corner.y)));
-                let backdrop = list.commands()[..index].iter().rev().find_map(|cmd| {
-                    match cmd {
-                        DrawCommand::FillRect { rect, color } if rect.contains(corner) => Some(*color),
-                        _ => None,
-                    }
-                });
-                assert_eq!(backdrop, Some(theme.colors.surface_subtle),
-                    "the cutout must expose chrome, not a second pane background");
+            for width in [800.0, 1040.0] {
+                let (_, nodes) = paint(&store(), width, &theme);
+                let search = nodes.iter().find(|n| n.role == AccessibilityRole::TextField).unwrap();
+                let row = nodes.iter().find(|n| n.label.as_deref() == Some("Notes")).unwrap();
+                assert!(search.bounds.origin.y + search.bounds.size.height <= row.bounds.origin.y);
+                assert!(search.bounds.size.width >= 80.0);
             }
         }
     }
@@ -497,10 +565,7 @@ mod tests {
                         .count(),
                     1
                 );
-                assert_eq!(
-                    nodes.iter().any(|n| n.role == AccessibilityRole::ComboBox),
-                    width < theme.layout.compact_window_width
-                );
+                assert!(nodes.iter().any(|n| n.role == AccessibilityRole::ComboBox));
                 let row = nodes
                     .iter()
                     .find(|n| {
@@ -582,6 +647,27 @@ mod tests {
                 && app.selected_app.get().is_none()
         );
         assert_eq!(app.ui.browse_scroll.offset_y(), 0.0);
+    }
+
+    #[test]
+    fn channel_precedes_get_and_beta_discloses_risk() {
+        let app = store();
+        let mut beta = release();
+        beta.version = "1.1.0-beta.1".into();
+        app.selected_app.set(Some(beta.bundle_id.clone()));
+        app.release_status.set(ReleaseStatus::Ready(beta, vec![]));
+        for theme in [Theme::LIGHT, Theme::DARK] {
+            for width in [360.0, 800.0, 1040.0] {
+                let (list, nodes) = paint(&app, width, &theme);
+                let get = nodes.iter().find(|n| n.label.as_deref() == Some("Get")).unwrap();
+                assert!(nodes.iter().any(|n| n.role == AccessibilityRole::ComboBox
+                    && n.bounds.origin.y < get.bounds.origin.y + get.bounds.size.height
+                    && n.bounds.origin.y + n.bounds.size.height > get.bounds.origin.y
+                    && n.bounds.origin.x + n.bounds.size.width <= get.bounds.origin.x));
+                assert!(list.commands().iter().any(|cmd| matches!(cmd,
+                    DrawCommand::DrawText { command } if command.text.contains("Beta releases"))));
+            }
+        }
     }
 
     #[test]
