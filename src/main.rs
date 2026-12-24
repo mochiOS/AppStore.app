@@ -44,6 +44,8 @@ struct StoreUi {
     categories: RefCell<Option<ui::CachedPicker>>,
     channel: RefCell<Option<ui::Channel>>,
     featured: State<usize>,
+    slide: State<(String, usize)>,
+    icons: State<Vec<LoadedIcon>>,
     browse_scroll: ScrollState,
     detail_scroll: ScrollState,
     buttons: RefCell<BTreeMap<String, ButtonInteractionState>>,
@@ -58,6 +60,8 @@ impl StoreUi {
             categories: RefCell::default(),
             channel: RefCell::default(),
             featured: State::new(0),
+            slide: State::new((String::new(), 0)),
+            icons: State::new(Vec::new()),
             browse_scroll: ScrollState::new(),
             detail_scroll: ScrollState::new(),
             buttons: RefCell::default(),
@@ -309,12 +313,13 @@ fn open_app(
     selected_app: &State<Option<String>>,
     release_status: &State<ReleaseStatus>,
     pending_release: &State<Option<PendingRelease>>,
+    images: &State<Vec<LoadedIcon>>,
 ) {
     selected_app.set(Some(bundle_id.to_string()));
-    request_channel(bundle_id, false, release_status, pending_release);
+    request_channel(bundle_id, false, release_status, pending_release, images);
 }
 
-fn request_channel(bundle_id: &str, beta: bool, release_status: &State<ReleaseStatus>, pending_release: &State<Option<PendingRelease>>) {
+fn request_channel(bundle_id: &str, beta: bool, release_status: &State<ReleaseStatus>, pending_release: &State<Option<PendingRelease>>, images: &State<Vec<LoadedIcon>>) {
     release_status.set(ReleaseStatus::Loading {
         bundle_id: bundle_id.to_string(),
     });
@@ -328,6 +333,9 @@ fn request_channel(bundle_id: &str, beta: bool, release_status: &State<ReleaseSt
         Ok(DataRequest::Ready(response)) => {
             pending_release.set(None);
             set_release_result(beta, bundle_id, Ok(response), release_status);
+            if let ReleaseStatus::Ready(release, _) = release_status.get() {
+                media::Queue::default().listing(release, images);
+            }
         }
         Err(error) => {
             pending_release.set(None);
@@ -371,9 +379,10 @@ fn app_tile(
             ui.text("Installed", "インストール済み")
         });
     }
+    let images = ui.icons.clone();
     row.on_select(move || {
         scroll.reset();
-        open_app(&bundle_id, &selected_app, &release_status, &pending_release);
+        open_app(&bundle_id, &selected_app, &release_status, &pending_release, &images);
     })
 }
 
@@ -444,7 +453,7 @@ fn section_view(
         .alignment(StackAlignment::Stretch)
         .gap(StackGap::Small)
         .child(heading)
-        .child(AdaptiveGrid::new(336.0, 86.0).fill_columns()
+        .child(AdaptiveGrid::new(336.0, 68.0).fill_columns()
             .spacing(Theme::current().spacing.large, Theme::current().spacing.small)
             .children(apps.into_iter().map(|app| {
             app_tile(
@@ -516,37 +525,39 @@ fn catalog_content(
         content = content.child(Text::caption(subtitle).tone(TextTone::Secondary));
     }
     if !searching && category.is_none() {
-        let picks: Vec<_> = storefront.sections.iter().flat_map(|s| &s.apps).take(3).collect();
+        let mut seen = HashSet::new();
+        let mut unique = HashSet::new();
+        let picks: Vec<_> = storefront.sections.iter().flat_map(|s| &s.apps)
+            .filter(|a| unique.insert(&a.bundle_id)).take(3).collect();
         let count = picks.len();
         let index = ui.featured.get() % count.max(1);
-        if let Some(featured) = picks.get(index) {
+        if let Some(featured) = picks.get(index).filter(|_| count > 1) {
+            seen.insert(featured.bundle_id.as_str());
             let id = featured.bundle_id.clone();
             let selected = selected_app.clone();
             let status = release_status.clone();
             let pending = pending_release.clone();
             let scroll = ui.detail_scroll.clone();
-            content = content.child(HStack::new().alignment(StackAlignment::Center)
-                .gap(StackGap::ExtraLarge)
-                .child(app_icon(featured, icons).frame(88.0, 88.0))
-                .child(VStack::new().alignment(StackAlignment::Stretch).gap(StackGap::Small)
-                    .child(Text::metadata(ui.text("Featured", "ピックアップ")))
-                    .child(PageHeader::new(featured.name.clone()).subtitle(featured.subtitle.clone().unwrap_or_else(|| featured.developer.clone())))
-                    .layout().flex_grow(1.0).flex_shrink(1.0))
+            let images = ui.icons.clone();
+            let back = ui.featured.clone();
+            let next = back.clone();
+            let controls = HStack::new().alignment(StackAlignment::Center).gap(StackGap::Small)
                 .child(ui.button("featured",ui.text("View", "詳細を見る")).style(ButtonStyle::Accent)
                     .on_click(move || {
                         scroll.reset();
-                        open_app(&id, &selected, &status, &pending);
-                    })));
+                        open_app(&id, &selected, &status, &pending, &images);
+                    }))
+                .child(ui.button("featured-back", "").leading_symbol(SymbolName::ChevronLeft).accessibility_label(ui.text("Previous", "前へ"))
+                    .on_click(move || back.set((index + count - 1) % count)))
+                .child(ui.button("featured-next", "").leading_symbol(SymbolName::ChevronRight).accessibility_label(ui.text("Next", "次へ"))
+                    .on_click(move || next.set((index + 1) % count)));
+            content = content.child(HStack::new().alignment(StackAlignment::Center)
+                .gap(StackGap::Large)
+                .child(app_icon(featured, icons).frame(80.0, 80.0))
+                .child(VStack::new().alignment(StackAlignment::Stretch).gap(StackGap::Small)
+                    .child(PageHeader::new(featured.name.clone()).subtitle(featured.subtitle.clone().unwrap_or_else(|| featured.developer.clone())))
+                    .child(controls).layout().flex_grow(1.0).flex_shrink(1.0)));
         }
-        if count > 1 {
-            let back = ui.featured.clone();
-            let next = back.clone();
-            content = content.child(HStack::new().alignment(StackAlignment::Center).gap(StackGap::Small)
-                .child(ui.button("featured-back", ui.text("Previous", "前へ")).on_click(move || back.set((index + count - 1) % count)))
-                .child(Text::metadata(format!("{} / {}", index + 1, count)))
-                .child(ui.button("featured-next", ui.text("Next", "次へ")).on_click(move || next.set((index + 1) % count))));
-        }
-        let mut seen = HashSet::new();
         for section in &storefront.sections {
             let apps: Vec<_> = section
                 .apps
@@ -1148,7 +1159,7 @@ fn app_detail(
                 }),
         );
     }
-    let mut facts = Vec::new();
+    let mut facts = vec![app.developer.clone()];
     if !app.category.trim().is_empty() {
         facts.push(app.category.clone());
     }
@@ -1160,7 +1171,7 @@ fn app_detail(
     }
     let mut content = VStack::new()
         .alignment(StackAlignment::Stretch)
-        .gap(StackGap::ExtraLarge)
+        .gap(StackGap::Large)
         .child(
             HStack::new()
                 .alignment(StackAlignment::Center)
@@ -1186,9 +1197,7 @@ fn app_detail(
                         .flex_shrink(1.0),
                 ),
         );
-    if app.subtitle.as_deref().is_some_and(|s| !s.trim().is_empty() && s != app.developer) {
-        content = content.child(Text::body(app.developer.clone()).tone(TextTone::Secondary));
-    }
+
     let mut controls = VStack::new().alignment(StackAlignment::Stretch)
         .gap(StackGap::Small).child(actions);
     if !facts.is_empty() {
@@ -1257,20 +1266,42 @@ fn app_detail(
     }
     if let Some(r) = &release {
         let key = media::prefix(r);
-        let mut shots = icons.iter().filter(|i| i.bundle_id.starts_with(&key)).peekable();
-        if let Some(first) = shots.peek() {
-            let hero = Image::new(first.image.clone()).content_mode(ImageContentMode::Fill)
-                .radius(viewkit::theme::CornerRadius::ExtraLarge)
-                .accessibility_label(app.name.clone()).layout().height(174.0);
-            content = VStack::new().alignment(StackAlignment::Stretch).gap(StackGap::Large)
-                .child(hero).child(content)
-                .child(Text::styled(ui.text("Screenshots", "スクリーンショット"), TextRole::TitleSmall))
-                .child(AdaptiveGrid::new(300.0, 204.0).fill_columns()
-                    .spacing(Theme::current().spacing.large, Theme::current().spacing.large)
-                    .children(shots.enumerate().map(|(index, shot)| Image::new(shot.image.clone())
-                        .content_mode(ImageContentMode::Fit)
-                        .radius(viewkit::theme::CornerRadius::Large)
-                        .accessibility_label(format!("{} {}", app.name, index+1)))));
+        let shots: Vec<_> = icons.iter().filter(|i| i.bundle_id.starts_with(&key)).collect();
+        let count = shots.len();
+        if count > 0 {
+            let (current, index) = ui.slide.get();
+            let index = if current == key { index % count } else { 0 };
+            let mut caption = HStack::new().gap(StackGap::Small).alignment(StackAlignment::Center)
+                .child(Text::caption(ui.text("Screenshots", "スクリーンショット")).tone(TextTone::Secondary)
+                    .layout().flex_grow(1.0).flex_shrink(1.0));
+            if count > 1 {
+                let back = ui.slide.clone();
+                let next = back.clone();
+                let previous_key = key.clone();
+                caption = caption
+                    .child(ui.button("image-back", "").leading_symbol(SymbolName::ChevronLeft).accessibility_label(ui.text("Previous image", "前の画像"))
+                        .on_click(move || back.set((previous_key.clone(), (index + count - 1) % count))))
+                    .child(Text::metadata(format!("{} / {}", index+1, count)))
+                    .child(ui.button("image-next", "").leading_symbol(SymbolName::ChevronRight).accessibility_label(ui.text("Next image", "次の画像"))
+                        .on_click(move || next.set((key.clone(), (index + 1) % count))));
+            }
+            let gallery = Rc::new(VStack::new().alignment(StackAlignment::Stretch)
+                .gap(StackGap::Small)
+                .child(Image::new(shots[index].image.clone()).content_mode(ImageContentMode::Fit)
+                    .radius(viewkit::theme::CornerRadius::Large)
+                    .accessibility_label(format!("{} {}", app.name, index+1)).layout().height(200.0))
+                .child(caption));
+            let summary = Rc::new(content);
+            let columns = HStack::new().alignment(StackAlignment::Center).gap(StackGap::ExtraLarge)
+                .child(summary.clone().layout().flex_grow(1.0).flex_shrink(1.0))
+                .child(gallery.clone().layout().width(320.0));
+            content = VStack::new().alignment(StackAlignment::Stretch).gap(StackGap::ExtraLarge)
+                .child(ui::StoreLayout {
+                    breakpoint: Some(720.0),
+                    wide: VStack::new().alignment(StackAlignment::Stretch).child(columns),
+                    compact: VStack::new().alignment(StackAlignment::Stretch).gap(StackGap::Large)
+                        .child(summary).child(gallery),
+                });
         }
     }
     content
@@ -1542,7 +1573,7 @@ fn detail(
 
     let surface = ContentArea::pane(content);
     let mut toolbar = ActionToolbar::new(ui.toolbar.clone()).title(if is_detail {
-        ui.text("App Details", "アプリの詳細")
+        ""
     } else {
         &page_title
     });
@@ -1607,7 +1638,6 @@ struct AppStoreApp {
     install_status: State<InstallStatus>,
     pending_release: State<Option<PendingRelease>>,
     pending_install: State<Option<PendingInstall>>,
-    icons: State<Vec<LoadedIcon>>,
     media: media::Queue,
     installed_packages: State<Vec<InstalledPackage>>,
     inventory: State<PackageInventory>,
@@ -1632,7 +1662,6 @@ impl App for AppStoreApp {
             install_status: State::new(InstallStatus::Idle),
             pending_release: State::new(None),
             pending_install: State::new(None),
-            icons: State::new(Vec::new()),
             media: media::Queue::default(),
             installed_packages: State::new(Vec::new()),
             inventory: State::new(PackageInventory::Loading),
@@ -1667,7 +1696,7 @@ impl App for AppStoreApp {
         match api::start_storefront_request(request_id) {
             Ok(DataRequest::Pending) => self.pending_catalog = Some(request_id),
             Ok(DataRequest::Ready(storefront)) => {
-                self.media.catalog(&storefront, &self.icons);
+                self.media.catalog(&storefront, &self.ui.icons);
                 self.catalog = CatalogStatus::Ready(storefront);
                 self.catalog_revision.update(|revision| *revision = revision.wrapping_add(1));
             }
@@ -1690,7 +1719,7 @@ impl App for AppStoreApp {
             self.pending_catalog = None;
             match result {
                 Ok(storefront) => {
-                    self.media.catalog(&storefront, &self.icons);
+                    self.media.catalog(&storefront, &self.ui.icons);
                     self.catalog = CatalogStatus::Ready(storefront);
                 }
                 Err(error) => {
@@ -1703,7 +1732,7 @@ impl App for AppStoreApp {
             });
             return true;
         }
-        if self.media.handle(request_id, message, &self.icons) {
+        if self.media.handle(request_id, message, &self.ui.icons) {
             return true;
         }
         if let Some(pending) = self.pending_release.get()
@@ -1715,7 +1744,7 @@ impl App for AppStoreApp {
             self.pending_release.set(None);
             set_release_result(pending.beta, &pending.bundle_id, result, &self.release_status);
             if let ReleaseStatus::Ready(release, _) = self.release_status.get() {
-                self.media.listing(release, &self.icons);
+                self.media.listing(release, &self.ui.icons);
             }
             return true;
         }
@@ -1762,7 +1791,7 @@ impl AppStoreApp {
             &self.catalog,
             self.search.clone(),
             self.selection.clone(),
-            self.icons.clone(),
+            self.ui.icons.clone(),
             self.selected_app.clone(),
             self.release_status.clone(),
             self.pending_release.clone(),
@@ -1791,7 +1820,7 @@ impl AppStoreApp {
                 &self.ui,
             )))
             .child(page.layout().flex_grow(1.0));
-        ui::StoreLayout { wide, compact }
+        ui::StoreLayout { breakpoint: None, wide, compact }
     }
 }
 

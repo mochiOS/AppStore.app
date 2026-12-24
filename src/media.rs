@@ -62,8 +62,16 @@ fn screenshots(bytes: &[u8], release: &CatalogRelease) -> Vec<String> {
         .collect()
 }
 
+fn api_base() -> String {
+    #[cfg(not(target_os = "mochios"))]
+    if let Ok(url) = std::env::var("APPSTORE_API_BASE_URL") {
+        return url.trim_end_matches('/').to_string();
+    }
+    option_env!("APPSTORE_API_BASE_URL").unwrap_or(catalog::PRODUCTION_API_BASE_URL).to_owned()
+}
+
 fn icon_url(bundle: &str, raw: &str) -> Option<String> {
-    let base = option_env!("APPSTORE_API_BASE_URL").unwrap_or(catalog::PRODUCTION_API_BASE_URL);
+    let base = api_base();
     let origin = base.strip_suffix("/api/v1")?;
     let path = raw.strip_prefix(origin).unwrap_or(raw);
     let parts: Vec<_> = path.strip_prefix("/api/v1/apps/")?.split('/').collect();
@@ -110,7 +118,7 @@ impl Queue {
         self.jobs.retain(|j| matches!(j.asset, Asset::Icon(_)));
         images.update(|v| v.retain(|i| !i.bundle_id.starts_with('/')));
         self.pixels = 0;
-        let base = option_env!("APPSTORE_API_BASE_URL").unwrap_or(catalog::PRODUCTION_API_BASE_URL);
+        let base = api_base();
         let url = format!(
             "{}/apps/{}/releases/{}/listing",
             base.trim_end_matches('/'),

@@ -147,9 +147,10 @@ pub(super) fn channel_picker(
         .accessibility_label(ui.text("Release channel", "配布チャンネル"));
     for (flag, name) in [(false, "Stable"), (true, "Beta")] {
         let (id, beta, status, pending) = (id.to_owned(), beta.clone(), status.clone(), pending.clone());
+        let images = ui.icons.clone();
         menu = menu.option(name, move || {
             beta.set(flag);
-            request_channel(&id, flag, &status, &pending);
+            request_channel(&id, flag, &status, &pending, &images);
         });
     }
     let picker = Rc::new(menu);
@@ -234,6 +235,7 @@ pub(super) fn compact_navigation(
 }
 
 pub(super) struct StoreLayout {
+    pub(super) breakpoint: Option<f32>,
     pub(super) wide: VStack,
     pub(super) compact: VStack,
 }
@@ -248,7 +250,7 @@ impl StoreLayout {
     }
 
     fn content(&self, width: f32, theme: &Theme) -> &dyn View {
-        if width >= theme.layout.compact_window_width {
+        if width >= self.breakpoint.unwrap_or(theme.layout.compact_window_width) {
             &self.wide
         } else {
             &self.compact
@@ -308,7 +310,6 @@ mod tests {
             install_status: State::new(InstallStatus::Idle),
             pending_release: State::new(None),
             pending_install: State::new(None),
-            icons: State::new(Vec::new()),
             media: media::Queue::default(),
             installed_packages: State::new(Vec::new()),
             inventory: State::new(PackageInventory::Ready),
