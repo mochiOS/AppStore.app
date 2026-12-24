@@ -3,7 +3,7 @@ use core::fmt;
 use mochios_net_device_protocol::{
     HTTP_CLOSE_REQUEST_LEN, HTTP_READ_REQUEST_LEN, HTTP_READ_RESULT_BASE_LEN, HttpFailure,
     HttpMethod, HttpStream, MAX_HTTP_IPC_DATA_LEN, Opcode, decode_http_read_result,
-    decode_http_request_result, encode_http_close, encode_http_read, encode_http_request,
+    decode_http_request_result, encode_http_close, encode_http_read, encode_http_request_with_range, HTTP_REQUEST_BASE_LEN,
 };
 
 use crate::catalog::{PRODUCTION_API_BASE_URL, ReleaseResponse, Storefront};
@@ -151,14 +151,15 @@ fn start_async_get(
     range: &str,
 ) -> Result<DataRequest<Vec<u8>>, ApiError> {
     let service = network_service()?;
-    let mut request = vec![0; 48 + url.len()];
-    let request_length = encode_http_request(
+    let mut request = vec![0; HTTP_REQUEST_BASE_LEN + url.len() + range.len()];
+    let request_length = encode_http_request_with_range(
         request_id,
         HttpMethod::Get,
         timeout_ms,
         url,
-        range,
         "",
+        "",
+        range,
         &[],
         &mut request,
     )
