@@ -377,7 +377,7 @@ fn app_tile(
         app.name.clone(),
     )
     .leading_view(app_icon(app, icons))
-    .artwork_size(44.0)
+    .artwork_size(Theme::current().layout.avatar_size + Theme::current().spacing.medium)
     .subtitle(description)
     .single_line(true);
     if let Some(package) = installed {
@@ -561,7 +561,7 @@ fn catalog_content(
                     .on_click(move || next.set((index + 1) % count)));
             content = content.child(HStack::new().alignment(StackAlignment::Center)
                 .gap(StackGap::Large)
-                .child(app_icon(featured, icons).frame(80.0, 80.0))
+                .child(app_icon(featured, icons).frame(Theme::current().layout.avatar_size * 2.5, Theme::current().layout.avatar_size * 2.5))
                 .child(VStack::new().alignment(StackAlignment::Stretch).gap(StackGap::Small)
                     .child(PageHeader::new(featured.name.clone()).subtitle(featured.subtitle.clone().unwrap_or_else(|| featured.developer.clone())))
                     .child(controls).layout().flex_grow(1.0).flex_shrink(1.0)));
@@ -1302,19 +1302,20 @@ fn app_detail(
                     .child(ui.button("image-next", "").leading_symbol(SymbolName::ChevronRight).accessibility_label(ui.text("Next image", "次の画像"))
                         .on_click(move || next.set((key.clone(), (index + 1) % count))));
             }
+            let gallery_width = Theme::current().layout.content_max_width / 2.0;
             let gallery = Rc::new(VStack::new().alignment(StackAlignment::Stretch)
                 .gap(StackGap::Small)
                 .child(Image::new(shots[index].image.clone()).content_mode(ImageContentMode::Fit)
                     .radius(viewkit::theme::CornerRadius::Large)
-                    .accessibility_label(format!("{} {}", app.name, index+1)).layout().height(200.0))
+                    .accessibility_label(format!("{} {}", app.name, index+1)).layout().height(gallery_width * 10.0 / 16.0))
                 .child(caption));
             let summary = Rc::new(content);
             let columns = HStack::new().alignment(StackAlignment::Center).gap(StackGap::ExtraLarge)
                 .child(summary.clone().layout().flex_grow(1.0).flex_shrink(1.0))
-                .child(gallery.clone().layout().width(320.0));
+                .child(gallery.clone().layout().width(gallery_width));
             content = VStack::new().alignment(StackAlignment::Stretch).gap(StackGap::ExtraLarge)
                 .child(ui::StoreLayout {
-                    breakpoint: Some(720.0),
+                    breakpoint: Some(Theme::current().layout.content_max_width),
                     wide: VStack::new().alignment(StackAlignment::Stretch).child(columns),
                     compact: VStack::new().alignment(StackAlignment::Stretch).gap(StackGap::Large)
                         .child(summary).child(gallery),

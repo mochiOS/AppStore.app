@@ -244,10 +244,9 @@ pub(super) struct StoreLayout {
     pub(super) compact: VStack,
 }
 impl StoreLayout {
-    const MAX_WIDTH: f32 = 1180.0;
 
-    fn centered(mut bounds: Rect) -> Rect {
-        let width = bounds.size.width.min(Self::MAX_WIDTH);
+    fn centered(mut bounds: Rect, theme: &Theme) -> Rect {
+        let width = bounds.size.width.min(theme.layout.standard_window_width);
         bounds.origin.x += (bounds.size.width - width) * 0.5;
         bounds.size.width = width;
         bounds
@@ -264,14 +263,14 @@ impl StoreLayout {
 impl View for StoreLayout {
     fn measure(&self, c: Constraints, context: &mut MeasureContext<'_>) -> Size {
         let mut inner = c;
-        inner.maximum.width = c.maximum.width.min(Self::MAX_WIDTH);
+        inner.maximum.width = c.maximum.width.min(context.theme.layout.standard_window_width);
         inner.minimum.width = c.minimum.width.min(inner.maximum.width);
         let mut size = self.content(inner.maximum.width, context.theme).measure(inner, context);
         size.width = size.width.max(c.minimum.width);
         size
     }
     fn paint(&self, bounds: Rect, context: &mut PaintContext<'_>) {
-        let bounds = Self::centered(bounds);
+        let bounds = Self::centered(bounds, context.theme);
         self.content(bounds.size.width, context.theme)
             .paint(bounds, context);
     }
@@ -281,7 +280,7 @@ impl View for StoreLayout {
         event: &ViewEvent,
         context: &mut EventContext<'_>,
     ) -> EventResult {
-        let bounds = Self::centered(bounds);
+        let bounds = Self::centered(bounds, context.theme());
         self.content(bounds.size.width, context.theme())
             .handle_event(bounds, event, context)
     }
