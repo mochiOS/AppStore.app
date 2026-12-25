@@ -1,3 +1,4 @@
+use viewkit::theme::component_metrics::gallery as ui_size;
 #[cfg(target_os = "mochios")]
 mod api;
 #[cfg(not(target_os = "mochios"))]
@@ -461,7 +462,7 @@ fn section_view(
         .alignment(StackAlignment::Stretch)
         .gap(StackGap::Small)
         .child(heading)
-        .child(AdaptiveGrid::new(336.0, 62.0).fill_columns()
+        .child(AdaptiveGrid::new(ui_size::TILE_WIDTH, ui_size::TILE_HEIGHT).fill_columns()
             .spacing(Theme::current().spacing.large, Theme::current().spacing.extra_small)
             .children(apps.into_iter().map(|app| {
             app_tile(
@@ -1307,7 +1308,7 @@ fn app_detail(
                 .gap(StackGap::Small)
                 .child(Image::new(shots[index].image.clone()).content_mode(ImageContentMode::Fit)
                     .radius(viewkit::theme::CornerRadius::Large)
-                    .accessibility_label(format!("{} {}", app.name, index+1)).layout().height(gallery_width * 10.0 / 16.0))
+                    .accessibility_label(format!("{} {}", app.name, index+1)).layout().height(gallery_width * ui_size::PREVIEW_HEIGHT / ui_size::PREVIEW_WIDTH))
                 .child(caption));
             let summary = Rc::new(content);
             let columns = HStack::new().alignment(StackAlignment::Center).gap(StackGap::ExtraLarge)
