@@ -28,3 +28,6 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("mochios"))'] }
