@@ -1,7 +1,7 @@
 {
   "format": 1,
   "steps": [
-    "$(MOCHIOS_CARGO) --manifest-path $(PROJECT)/Cargo.toml --bin appstore",
+    "$(APPSTORE_ENV) $(MOCHIOS_CARGO) --manifest-path $(PROJECT)/Cargo.toml --bin appstore",
     "python3 $(ROOT)/tools/devkit/build-support/package-app.py --source $(PROJECT) --binary $(RUST_TARGET_DIR)/x86_64-unknown-mochios/release/appstore --mpack $(MPACK)"
   ],
   "package": {
