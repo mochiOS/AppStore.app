@@ -153,6 +153,16 @@ struct InstalledPackage {
     auto_update: bool,
 }
 
+impl InstalledPackage {
+    // The service additionally verifies the receipt and the complete manifest.
+    fn can_enable_updates(&self) -> bool {
+        let parts = self.version.split('.');
+        self.store && self.removable && !self.built_in && self.kind == "application"
+            && parts.clone().count() == 3
+            && parts.into_iter().all(|n| n.parse::<u64>().is_ok_and(|v| v.to_string() == n))
+    }
+}
+
 #[derive(Clone)]
 enum ReleaseStatus {
     Idle,
@@ -895,14 +905,22 @@ fn load_installed_packages(
     std::thread::Builder::new()
         .name("app-store-inventory".into())
         .spawn(move || {
-            let initial = query_installed_packages();
+            // Keep the inventory busy until the transaction finishes. A focus
+            // event must not issue a synchronous list call during an update.
+            let snapshot = query_installed_packages();
             #[cfg(target_os = "mochios")]
-            let updates: Vec<_> = initial.iter().flatten().filter(|p| p.store && p.auto_update && p.removable && !p.built_in).cloned().collect();
-            if sender.send(initial).is_err() { return; }
-            notifier.notify();
-            #[cfg(target_os = "mochios")]
-            if !updates.is_empty() && standard_apps::update(&updates) {
-                if sender.send(query_installed_packages()).is_ok() { notifier.notify(); }
+            let snapshot = {
+                let updates: Vec<_> = snapshot.iter().flatten()
+                    .filter(|p| p.auto_update && p.can_enable_updates())
+                    .cloned().collect();
+                if !updates.is_empty() && standard_apps::update(&updates) {
+                    query_installed_packages()
+                } else {
+                    snapshot
+                }
+            };
+            if sender.send(snapshot).is_ok() {
+                notifier.notify();
             }
         })?;
     Ok(subscription)
@@ -1149,7 +1167,7 @@ fn app_detail(
         actions = actions.child(
             ui.button(format!("remove:{}", app.bundle_id), ui.text("Remove", "削除"))
                 .style(ButtonStyle::Standard)
-                .enabled(pending_install.get().is_none() && !matches!(install_status.get(), InstallStatus::Installing { .. }))
+                .enabled(matches!(inventory, PackageInventory::Ready) && pending_install.get().is_none() && !matches!(install_status.get(), InstallStatus::Installing { .. }))
                 .on_click(move || {
                     remove_status.set(InstallStatus::Removing {
                         bundle_id: bundle_id.clone(),
@@ -1229,7 +1247,7 @@ fn app_detail(
     }
     content = content.child(controls);
     #[cfg(target_os = "mochios")]
-    if let Some(current) = installed.as_ref().filter(|p| p.store && p.removable) {
+    if let Some(current) = installed.as_ref().filter(|p| p.can_enable_updates() || (p.store && p.removable && p.auto_update)) {
         let id = current.package_id.clone();
         let enable = !current.auto_update;
         let packages = installed_packages.clone();
@@ -1238,7 +1256,7 @@ fn app_detail(
             else { ui.text("Disable auto-updates", "自動更新を停止する") };
         content = content.child(ui.button(format!("updates:{id}"), title)
             .style(ButtonStyle::Standard)
-            .enabled(pending_install.get().is_none() && !matches!(install_status.get(), InstallStatus::Installing { .. }))
+            .enabled(matches!(inventory, PackageInventory::Ready) && pending_install.get().is_none() && !matches!(install_status.get(), InstallStatus::Installing { .. }))
             .on_click(move || {
                 if let Err(message) = mochios_package_client::set_store_updates(&id, enable)
                     .map_err(|e| e.to_string()).and_then(|_| refresh_installed_packages(&packages)) {
@@ -1700,31 +1718,21 @@ impl App for AppStoreApp {
         #[cfg(target_os = "mochios")]
         self.setup.start_after_first_frame();
 
-        match load_installed_packages(self.installed_packages.clone(), self.inventory.clone()) {
-            Ok(subscription) => self.inventory_subscription = Some(subscription),
-            Err(error) => {
-                let _ = writeln!(std::io::stderr(), "App Store inventory worker: {error}");
-                self.inventory.set(PackageInventory::Failed(self.ui.text(
-                    "Reading installed applications could not start.",
-                    "インストール済みのアプリを読み込めませんでした。",
-                ).into()));
-            }
-        }
+        self.reload_store();
+    }
 
-        let request_id = next_request_id(STOREFRONT_REQUEST_PREFIX);
-        match api::start_storefront_request(request_id) {
-            Ok(DataRequest::Pending) => self.pending_catalog = Some(request_id),
-            Ok(DataRequest::Ready(storefront)) => {
-                self.media.catalog(&storefront, &self.ui.icons);
-                self.catalog = CatalogStatus::Ready(storefront);
-                self.catalog_revision.update(|revision| *revision = revision.wrapping_add(1));
-            }
-            Err(error) => {
-                let _ = writeln!(std::io::stderr(), "App Store catalog: {error}");
-                self.catalog = CatalogStatus::Failed;
-                self.catalog_revision.update(|revision| *revision = revision.wrapping_add(1));
-            }
+    fn reopened(&mut self) {
+        if self.pending_catalog.is_some() || self.pending_release.get().is_some()
+            || self.pending_install.get().is_some()
+            || matches!(self.inventory.get(), PackageInventory::Loading)
+            || matches!(self.install_status.get(), InstallStatus::Installing { .. } | InstallStatus::Removing { .. })
+        {
+            return;
         }
+        self.selected_app.set(None);
+        self.release_status.set(ReleaseStatus::Idle);
+        self.install_status.set(InstallStatus::Idle);
+        self.reload_store();
     }
 
     fn handle_platform_message(&mut self, message: &[u8]) -> bool {
@@ -1800,6 +1808,35 @@ impl App for AppStoreApp {
 }
 
 impl AppStoreApp {
+    fn reload_store(&mut self) {
+        self.inventory.set(PackageInventory::Loading);
+        match load_installed_packages(self.installed_packages.clone(), self.inventory.clone()) {
+            Ok(subscription) => self.inventory_subscription = Some(subscription),
+            Err(error) => {
+                let _ = writeln!(std::io::stderr(), "App Store inventory worker: {error}");
+                self.inventory.set(PackageInventory::Failed(self.ui.text(
+                    "Reading installed applications could not start.",
+                    "インストール済みのアプリを読み込めませんでした。",
+                ).into()));
+            }
+        }
+
+        let request_id = next_request_id(STOREFRONT_REQUEST_PREFIX);
+        match api::start_storefront_request(request_id) {
+            Ok(DataRequest::Pending) => self.pending_catalog = Some(request_id),
+            Ok(DataRequest::Ready(storefront)) => {
+                self.media.catalog(&storefront, &self.ui.icons);
+                self.catalog = CatalogStatus::Ready(storefront);
+                self.catalog_revision.update(|revision| *revision = revision.wrapping_add(1));
+            }
+            Err(error) => {
+                let _ = writeln!(std::io::stderr(), "App Store catalog: {error}");
+                self.catalog = CatalogStatus::Failed;
+                self.catalog_revision.update(|revision| *revision = revision.wrapping_add(1));
+            }
+        }
+    }
+
     fn store_view(&self) -> ui::StoreLayout {
         let _ = self.catalog_revision.get();
         let storefront = match &self.catalog {
@@ -1932,6 +1969,25 @@ mod tests {
         );
         assert!(list.commands().iter().any(|cmd| matches!(cmd,
             DrawCommand::DrawText { command } if command.text == "Paint")));
+    }
+
+    #[test]
+    fn update_preferences_only_offer_stable_store_applications() {
+        let mut package = super::InstalledPackage {
+            package_id: "org.example.editor".into(), name: "Editor".into(),
+            version: "1.0.0".into(), kind: "binary".into(), built_in: false,
+            removable: true, store: true, auto_update: false,
+        };
+        assert!(!package.can_enable_updates());
+        package.kind = "application".into();
+        assert!(package.can_enable_updates());
+        for v in ["1.2", "1.2.3.4", "1.02.3", "1.2.3-beta.1", "1.2.+3"] {
+            package.version = v.into();
+            assert!(!package.can_enable_updates());
+        }
+        package.version = "1.2.3".into();
+        package.store = false;
+        assert!(!package.can_enable_updates());
     }
 
     #[test]
